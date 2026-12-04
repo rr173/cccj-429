@@ -4,14 +4,28 @@
 登记、纠正、交接实物叶片并开立/批准送修清单，所有写操作在全局锁内串行化，
 读取到的实物去向与可装判定始终一致。
 
+服务由两端组成：
+
+| 进程 | 文件 | 职责 |
+|---|---|---|
+| 馆务端 | `server.py` | 现有全部领域（叶片/提案/清单/读本/勘误）+ **复制许可、订单、送印登记、撤回** |
+| 印务端 | `print_service.py` | 独立持久化的模拟印务：排队、整批开印、整批停印；不连接真实打印机，可单独重启 |
+
 ## 启动
 
 ```bash
-python3 server.py --port 8000 --data ./data
+# 1) 印务端（独立进程、独立数据目录，可单独重启）
+python3 print_service.py --port 8001 --data ./print_data
+
+# 2) 馆务端（用 --print-url 指向印务端；留空则印务不可达模式）
+python3 server.py --port 8000 --data ./data --print-url http://127.0.0.1:8001
+
 # 健康检查
 curl -s http://127.0.0.1:8000/api/health
-# 历史哈希链校验
+curl -s http://127.0.0.1:8001/api/health
+# 历史哈希链校验（两端各自独立）
 curl -s http://127.0.0.1:8000/api/verify
+curl -s http://127.0.0.1:8001/api/verify
 ```
 
 数据目录下：
@@ -139,6 +153,66 @@ curl -s http://127.0.0.1:8000/api/verify
   - 同单号同组重送返回原 `version_no`（`idempotent_replay: true`）；
     同单号换一组返回 409 `publication_no_reused`。
 
+### 复制许可、订单与送印
+- `POST /api/licenses` 来源馆登记复制许可
+  ```json
+  {"actor":"curator_a","library":"library_A",
+   "license_id":"L-1","reader_id":"reader_xxx","version_no":1,
+   "purpose":"馆际复制-研究用","total_units":4,
+   "pages":["page_a","page_b"]}
+  ```
+  - 只能登记**本馆来源**的页面（`origin_library == library`），且须属于
+    指定出版版；`total_units` 为总页次上限，**一页印三份消耗三个页次**；
+    许可可跨页共用这一总量。
+- `GET /api/licenses?reader=…&library=…` / `GET /api/licenses/{id}`
+  含 `used_units`（已开印扣额）、`held_units`（在途占额）、
+  `free_units`、`reserved_units`（为订单余量保留）、
+  `uncommitted_units`、`withdrawal_state` 与用到它的 `batches[]`。
+- `POST /api/licenses/{id}/withdraw` 来源馆撤回：`{"actor":"curator_a",
+  "library":"library_A","reason":"…"}`，只有来源馆可撤。
+  - 受理后立即停止用该许可登记**新批次**；相关已送出批次交印务端按
+    「开印与停印谁先成立」定论：先开印的保留原扣额与逐页归属，先停印的整批
+    不得开印、页次退回订单待印。
+  - 印务端不可达时状态为 `processing`（仍占额），恢复后 `reconcile` 收敛。
+- `POST /api/orders` 开订单：读本 + 版号 + 用途 + 各页正整数份数
+  ```json
+  {"actor":"curator_a","order_id":"O-1","reader_id":"reader_xxx",
+   "version_no":1,"purpose":"馆际复制-研究用",
+   "pages":[{"page_id":"page_a","copies":4},{"page_id":"page_b","copies":4}]}
+  ```
+  - 订单底本在建单时固定：之后读本出版新版本不改变既有订单的 `version_no`，
+    新版本许可也不参与旧订单的配额。
+- `GET /api/orders` / `GET /api/orders/{id}`：`page_state[]` 逐页给出
+  `requested/printed/in_flight/pending`；`reservations[]` 为当前保留的逐页
+  许可搭配；`waitlisted` 表示整笔余量候补；`batches[]` 含每批进度。
+- `POST /api/orders/{id}/batches` 送印：`batch_no` 由调用者指定
+  ```json
+  {"actor":"curator_a","batch_no":"B-1",
+   "items":[{"page_id":"page_a","license_id":"L-1","copies":2},
+            {"page_id":"page_b","license_id":"L-2","copies":1}]}
+  ```
+  - 只能从该订单**已保留余量**中取页次，超出即 409
+    `batch_exceeds_reservation`；许可须与订单的读本/版号/用途一致。
+  - 同号同请求重送返回原批次及进度（`idempotent_replay`），不重复占额；
+    同号改内容 409 `batch_no_reused`；已停印的编号重送恒为 `cancelled`。
+- `GET /api/print/batches?order=…&state=…` / `GET /api/print/batches/{no}`
+  馆务端批次台账：`state`（`pending` 未送达 / `queued` / `printed` /
+  `cancelled` / `rejected`）、`licenses[]` 逐许可归属、`progress`。
+- `POST /api/print/batches/{no}/stop` 馆员停印排队批次；开印后停印不生效。
+- `POST /api/print/reconcile` 与印务端核对/补送所有未决批次（恢复通信后用）。
+- `GET /api/copy-accounting` 同一时点读取订单余量、许可占额与已印扣额，
+  `consistent` 表明各部分互相对得上。
+
+印务端（独立 HTTP，调用方直接指定批次编号，无需 `actor`）：
+
+| 端点 | 作用 |
+|---|---|
+| `POST /api/batches` | 排队；同号同内容幂等返回原批次，同号异内容 409 |
+| `GET /api/batches` / `GET /api/batches/{no}` | 队列与单批进度 |
+| `POST /api/batches/{no}/start` | 整批开印，永久扣额；已停印的批次 409 |
+| `POST /api/batches/{no}/cancel` | 整批停印；已开印 409；**批次不存在时留下停印墓碑**，之后同号送印不会排队 |
+| `GET /api/verify` / `GET /api/events` / `GET /api/health` | 历史校验与观测 |
+
 ### 历史
 - `GET /api/events?type=errata_published&slim=1`
 - `GET /api/verify`
@@ -168,16 +242,44 @@ curl -s http://127.0.0.1:8000/api/verify
 | 重启后仍可查任一版本及其勘误签认 | 读本、勘误写入哈希链事件快照并重放 |
 | 同单号同组重送返回原版号；换组拒绝 | `reader.publications[pub_no]` 记 `group_hash`/`version_no` |
 
+## 复制订单与送印：规则与实现对应
+
+| 规则 | 实现 |
+|---|---|
+| 许可由页面来源馆登记，限定读本出版版、该馆若干页、用途与总页次 | `create_license` 校验 `origin_library`、版内页、`total_units` 正整数 |
+| 同页印三份消耗三个页次；许可可跨页共用总量 | 配额按「许可总量→页」二部图分配，`copies` 直接计页次 |
+| 订单选定读本、版号、用途与各页正整数份数 | `create_order`；`seq` 记接收先后 |
+| 多份许可可覆盖同一页，订单可合用不同许可 | 流网络允许多许可汇入同一页；批次逐页记 `license_id` |
+| 按接收先后判定：能配齐才为订单保留配额，配不齐整笔余量候补 | `plan_allocations` 逐单将前缀需求入流，最大流饱和才保留 |
+| 确定一单能否配齐时允许调整较早订单未送印的许可搭配 | 每轮对已保留前缀整体重算流，搭配可变但保留页次不减 |
+| 新许可、撤回、停印返还都重新判定候补 | 所有视图即时调用 `_plan_now()`，无缓存配额 |
+| 新出版版本不改既有订单底本，也不继承旧版许可 | 订单存 `version_no`；`_planning_licenses` 按版号/用途过滤 |
+| 馆员从已保留余量分批送印，编号由调用者指定 | `register_print_batch`；`_check_batch_reservation` 超额即拒 |
+| 已登记的页次、版号、许可归属固定 | 批次存 `content_hash`、`items`、`version_no`；重送校验 |
+| 同号同请求返回原批次及进度，改动拒绝，不重复占额 | 编号幂等 + `batch_no_reused` 409 |
+| 独立持久化、可单独重启的本地印务服务 | `print_service.py`，自有 `events.log` + `state.json` |
+| 排队批次可停印；开印视为实物已出、永久扣额 | 印务端 `cancel`/`start`；馆务端按 `printed`/`cancelled` 记扣额 |
+| 已送印页次在开印/停印确认前占额，结果不明也不得挪用 | `_order_state` 把 `pending/queued` 记为 `in_flight` |
+| 恢复通信后必须能查实开印或停印结果 | `POST /api/print/reconcile` 查询/补送并按印务端状态归档 |
+| 撤回受理后停止用该许可登记新批次 | `license_withdrawing` 409；撤回许可不入 `_planning_licenses` |
+| 已送出批次以印务端开印/停印谁先成立为准 | 印务端终态不可逆；馆务端 `_apply_print_state` 不覆盖已确认历史 |
+| 先停印的整批不得开印，页次退回待印，有效配额可重分配 | 印务端停印后 `start` 409；订单 `pending` 回升，`_plan_now` 重判 |
+| 停印先到、原送印请求晚到或重送也不能重新排队 | 印务端墓碑批次：同号 `submit` 恒返回 `cancelled` |
+| 印务不可达时可显示撤回处理中，恢复后收敛 | `withdrawal.state=processing`；`_finalize_withdrawal` 待无未决批次才生效 |
+| 同一时点查询订单余量/占额/已印必须对得上 | `GET /api/copy-accounting` 全部由批次推导并给出 `consistent` |
+| 两端分别重启或重送不改变已确认历史 | 两端各自哈希链重放；`printed/cancelled` 为终态 |
+
 ## 测试
 
 ```bash
-python3 smoke_test.py      # 原有合订修复：15 组场景、52 项断言
-python3 errata_test.py     # 数字读本 + 联合勘误出版：13 组场景、53 项断言
+python3 smoke_test.py         # 原有合订修复：15 组场景、52 项断言
+python3 errata_test.py        # 数字读本 + 联合勘误出版：13 组场景、53 项断言
+python3 copy_orders_test.py   # 复制订单 + 送印/撤回/开印交错：11 组场景、57 项断言
 ```
 
-`errata_test.py` 覆盖：建读本时的页序/翻面/来源馆/装订与照片依据冻结、
-空白面成页、建本后更正与关闭不追改、勘误内重叠与争用插入点拒绝、
-两馆分签与重复签拒绝、整批出版与版本同版读取、同单号幂等与换组拒绝、
-行号平移仍沿用原签认、改写后补回相同文字仍失效、引文中段插入致失效、
-同批相互破坏整批拒绝、未签齐拒发、跨多页替换/删除/插入同版生效、
-并发签认与并发同单号出版、重启后版本/勘误/签认可查与哈希链校验。
+`copy_orders_test.py` 起**两端真实进程**，覆盖：许可登记与来源馆限制、
+先到先得保留与整笔候补、新许可到达后调整较早订单搭配、从保留余量送印与
+幂等重送/改单拒绝/超额拒绝、印务端开印后永久扣额与晚到停印无效、
+撤回即时停印并退回页次、撤回后不得再用该许可、开印先于撤回保留逐页归属、
+印务不可达时占额与撤回处理中、恢复后收敛、停印迁移先到与迟到送印不重排队、
+两端分别重启后已确认历史不变、新出版版本不改订单底本且不继承旧版许可。

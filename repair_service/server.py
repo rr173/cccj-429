@@ -30,6 +30,9 @@ import json
 import os
 import re
 import threading
+import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -88,6 +91,97 @@ def opt_int(v, name):
     if isinstance(v, bool) or not isinstance(v, int):
         raise ApiError(400, "bad_number", f"{name} 必须是整数")
     return v
+
+
+def opt_pos_int(v, name):
+    n = opt_int(v, name)
+    if n <= 0:
+        raise ApiError(400, "bad_number", f"{name} 必须是正整数")
+    return n
+
+
+# ---------------------------------------------------------------------------
+# 印务端 HTTP 客户端（馆务端的批次状态由印务端为准；不可达时显式标记）
+# ---------------------------------------------------------------------------
+
+class PrintUnreachable(Exception):
+    """印务端网络不可达 / 超时；不代表印务端没有执行该请求。"""
+
+
+class PrintClient:
+    def __init__(self, base_url: str, timeout: float = 3.0):
+        self.base_url = base_url.rstrip("/") if base_url else ""
+        self.timeout = timeout
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base_url)
+
+    def _call(self, method: str, path: str, body: dict | None = None):
+        if not self.configured:
+            raise PrintUnreachable("未配置印务端地址")
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(self.base_url + path, data=data,
+                                     method=method,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return r.status, json.loads(r.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                payload = json.loads(exc.read().decode("utf-8") or "{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = {"error": {"code": "print_bad_response",
+                                     "message": str(exc)}}
+            return exc.code, payload
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise PrintUnreachable(str(exc)) from exc
+
+    def submit_batch(self, payload: dict) -> dict:
+        status, out = self._call("POST", "/api/batches", payload)
+        if status >= 400:
+            err = out.get("error", {})
+            raise ApiError(409 if status == 409 else 502,
+                           err.get("code", "print_rejected"),
+                           err.get("message", "印务端拒绝送印"),
+                           details=err.get("details"))
+        return out
+
+    def start_batch(self, batch_no: str) -> dict:
+        status, out = self._call("POST",
+                                 f"/api/batches/{batch_no}/start", {})
+        if status >= 400:
+            err = out.get("error", {})
+            raise ApiError(409 if status == 409 else 502,
+                           err.get("code", "print_start_failed"),
+                           err.get("message", "印务端拒绝开印"),
+                           details=err.get("details"))
+        return out
+
+    def cancel_batch(self, batch_no: str, reason: str = "") -> dict:
+        status, out = self._call("POST",
+                                 f"/api/batches/{batch_no}/cancel",
+                                 {"reason": reason})
+        if status >= 400:
+            err = out.get("error", {})
+            raise ApiError(409 if status == 409 else 502,
+                           err.get("code", "print_cancel_failed"),
+                           err.get("message", "印务端拒绝停印"),
+                           details=err.get("details"))
+        return out
+
+    def get_batch(self, batch_no: str) -> dict | None:
+        status, out = self._call("GET", f"/api/batches/{batch_no}")
+        if status == 404:
+            return None
+        if status >= 400:
+            err = out.get("error", {})
+            raise ApiError(502, err.get("code", "print_read_failed"),
+                           err.get("message", "印务端查询失败"))
+        return out
+
 
 
 # ---------------------------------------------------------------------------
@@ -641,6 +735,160 @@ def erratum_affected_pages(erratum: dict) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# 复制订单 / 许可配额：小规模二部图最大流（许可总量 -> 各页余量）
+# ---------------------------------------------------------------------------
+
+class _Dinic:
+    def __init__(self):
+        self.g = []          # 邻接表 [to, cap, rev]
+        self.level = []
+        self.it = []
+
+    def add_node(self) -> int:
+        self.g.append([])
+        return len(self.g) - 1
+
+    def add_edge(self, u: int, v: int, cap: int) -> None:
+        self.g[u].append([v, cap, len(self.g[v])])
+        self.g[v].append([u, 0, len(self.g[u]) - 1])
+
+    def _bfs(self, s: int, t: int) -> bool:
+        self.level = [-1] * len(self.g)
+        self.level[s] = 0
+        q = [s]
+        for u in q:
+            for v, cap, _rev in self.g[u]:
+                if cap > 0 and self.level[v] < 0:
+                    self.level[v] = self.level[u] + 1
+                    q.append(v)
+        return self.level[t] >= 0
+
+    def _dfs(self, u: int, t: int, f: int) -> int:
+        if u == t:
+            return f
+        while self.it[u] < len(self.g[u]):
+            e = self.g[u][self.it[u]]
+            v, cap, rev = e
+            if cap > 0 and self.level[v] == self.level[u] + 1:
+                d = self._dfs(v, t, min(f, cap))
+                if d > 0:
+                    e[1] -= d
+                    self.g[v][rev][1] += d
+                    return d
+            self.it[u] += 1
+        return 0
+
+    def maxflow(self, s: int, t: int) -> int:
+        flow = 0
+        INF = 1 << 60
+        while self._bfs(s, t):
+            self.it = [0] * len(self.g)
+            while True:
+                f = self._dfs(s, t, INF)
+                if f <= 0:
+                    break
+                flow += f
+        return flow
+
+    def edge_flow(self, u: int, idx: int) -> int:
+        """某条正向边上的流量（反向边当前容量的镜像）。"""
+        e = self.g[u][idx]
+        return self.g[e[0]][e[2]][1]
+
+
+def _try_flow(orders: list[dict], licenses: dict[str, dict]) -> tuple[dict, bool]:
+    """对给定订单集合求可行配额分配；返回 (分配, 是否全部饱和)。"""
+    pages = sorted({pg for o in orders for pg, _n in o["remainder"]})
+    graph = _Dinic()
+    S = graph.add_node()
+    T = graph.add_node()
+    lic_nodes = {}
+    for lid, lic in licenses.items():
+        if lic.get("withdrawn"):
+            continue
+        node = graph.add_node()
+        lic_nodes[lid] = node
+        free = lic["total_units"] - lic.get("used_units", 0) \
+            - lic.get("held_units", 0)
+        graph.add_edge(S, node, max(0, free))
+    page_nodes = {pg: graph.add_node() for pg in pages}
+    total_demand = 0
+    for oi, o in enumerate(orders):
+        for pg, n in o["remainder"]:
+            dn = graph.add_node()
+            graph.add_edge(page_nodes[pg], dn, n)
+            graph.add_edge(dn, T, n)
+            total_demand += n
+    # 许可 -> 页（许可可跨页共用总页次，故容量只在许可->页之前受限）
+    INF = 1 << 30
+    lic_edges = {}
+    for lid, lic in licenses.items():
+        if lid not in lic_nodes:
+            continue
+        for pg in sorted(lic.get("pages", [])):
+            if pg in page_nodes:
+                idx = len(graph.g[lic_nodes[lid]])
+                graph.add_edge(lic_nodes[lid], page_nodes[pg], INF)
+                lic_edges[(lid, pg)] = idx
+    flow = graph.maxflow(S, T)
+    if flow != total_demand:
+        return {}, False
+    # 逐页确定性配对：先按许可编号分配流量，再按订单先后领取
+    per_page_units: dict[str, list[list]] = {pg: [] for pg in pages}
+    for (lid, pg), idx in lic_edges.items():
+        amt = graph.edge_flow(lic_nodes[lid], idx)
+        if amt > 0:
+            per_page_units[pg].append([lid, amt])
+    alloc: dict[str, list] = {o["id"]: [] for o in orders}
+    for pg in pages:
+        units = sorted(per_page_units[pg])
+        need = [(o["id"], dict(o["remainder"]).get(pg, 0)) for o in orders]
+        ui = 0
+        for oid, want in need:
+            got = 0
+            while got < want and ui < len(units):
+                lid, have = units[ui]
+                take = min(have, want - got)
+                alloc[oid].append({"page_id": pg, "license_id": lid,
+                                   "copies": take})
+                units[ui][1] -= take
+                got += take
+                if units[ui][1] == 0:
+                    ui += 1
+            if got < want:
+                return {}, False
+    return alloc, True
+
+
+def plan_allocations(orders: list[dict], licenses: dict[str, dict],
+                     excluded: set[str]) -> tuple[dict, set[str]]:
+    """
+    按订单接收先后，为未送印余量保留许可配额。
+
+    对每个订单依次试算：把它的余量加入前缀需求，若前缀全部需求都能在
+    现有许可余量上配齐（二部图最大流饱和），则保留；配不齐则该单整笔余量
+    候补（不加入需求），继续处理后面的订单。返工只调整搭配、不减少任何
+    已保留订单的页次。
+    返回 (各订单的 [(page_id, license_id, copies)], 候补订单集合)。
+    """
+    active = [o for o in orders
+              if o["id"] not in excluded and o["remainder"]]
+    if not active:
+        return {}, set()
+    included: list[dict] = []
+    waitlisted: set[str] = set()
+    for order in sorted(active, key=lambda o: o["seq"]):
+        trial = included + [order]
+        alloc, ok = _try_flow(trial, licenses)
+        if ok:
+            included = trial
+        else:
+            waitlisted.add(order["id"])
+    alloc, _ok = _try_flow(included, licenses)
+    return alloc, waitlisted
+
+
+# ---------------------------------------------------------------------------
 # 存储：内存状态 + append-only 哈希链事件日志（可重放、可校验）
 # ---------------------------------------------------------------------------
 
@@ -656,6 +904,10 @@ class Store:
         self.lists: dict[str, dict] = {}
         self.readers: dict[str, dict] = {}
         self.errata: dict[str, dict] = {}
+        self.licenses: dict[str, dict] = {}
+        self.orders: dict[str, dict] = {}
+        self.batches: dict[str, dict] = {}   # 馆务端登记的送印批次
+        self.print_client: PrintClient = PrintClient("")
         self.events: list[dict] = []
         self._replay()
 
@@ -691,7 +943,9 @@ class Store:
     def _save_snapshot(self):
         state = {"leaves": self.leaves, "proposals": self.proposals,
                  "lists": self.lists, "readers": self.readers,
-                 "errata": self.errata, "event_count": len(self.events)}
+                 "errata": self.errata, "licenses": self.licenses,
+                 "orders": self.orders, "batches": self.batches,
+                 "event_count": len(self.events)}
         tmp = self.snapshot_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
@@ -702,6 +956,7 @@ class Store:
         if os.path.exists(self.log_path):
             self.leaves, self.proposals, self.lists = {}, {}, {}
             self.readers, self.errata = {}, {}
+            self.licenses, self.orders, self.batches = {}, {}, {}
             self.events = []
             with open(self.log_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -721,20 +976,28 @@ class Store:
             self.lists = state.get("lists", {})
             self.readers = state.get("readers", {})
             self.errata = state.get("errata", {})
+            self.licenses = state.get("licenses", {})
+            self.orders = state.get("orders", {})
+            self.batches = state.get("batches", {})
 
     def _apply_snapshot(self, snaps: dict):
         """snapshots 按实体类型存放：单个实体或实体列表（同一事件变更多份时）。"""
-        for t, coll in (("leaf", self.leaves),
-                        ("proposal", self.proposals),
-                        ("list", self.lists),
-                        ("reader", self.readers),
-                        ("erratum", self.errata)):
+        for t, coll, key in (("leaf", self.leaves, "id"),
+                             ("proposal", self.proposals, "id"),
+                             ("list", self.lists, "id"),
+                             ("reader", self.readers, "id"),
+                             ("erratum", self.errata, "id"),
+                             ("license", self.licenses, "id"),
+                             ("order", self.orders, "id"),
+                             ("print_batch", self.batches, "batch_no")):
             got = snaps.get(t)
             if not got:
                 continue
             for ent in (got if isinstance(got, list) else [got]):
-                if ent and "id" in ent:
-                    coll[ent["id"]] = ent
+                if ent and key in ent:
+                    # 重放后的实体与事件快照必须是独立副本，后续变更不得
+                    # 反向污染内存中的历史事件（否则哈希链会自行断裂）。
+                    coll[ent[key]] = copy.deepcopy(ent)
 
     def verify_chain(self) -> dict:
         """逐条重算哈希链，给出可核对的历史依据校验结果。"""
@@ -2138,6 +2401,670 @@ class Store:
                 "idempotent_replay": False,
                 "reader": self.reader_view(rid)}
 
+    # ---- 复制许可 -------------------------------------------------------
+
+    def get_license(self, lid: str) -> dict:
+        if lid not in self.licenses:
+            raise ApiError(404, "license_not_found", f"许可 {lid} 不存在")
+        return self.licenses[lid]
+
+    def get_order(self, oid: str) -> dict:
+        if oid not in self.orders:
+            raise ApiError(404, "order_not_found", f"订单 {oid} 不存在")
+        return self.orders[oid]
+
+    def _version_pages(self, reader_id: str, version_no) -> tuple[dict, dict, dict]:
+        reader = self.get_reader(reader_id)
+        no = opt_int(version_no, "version_no")
+        ver = self._reader_version(reader, no)
+        return reader, ver, {p["page_id"]: p for p in ver["pages"]}
+
+    @staticmethod
+    def _order_seq_key(order: dict):
+        return (order["seq"], order["id"])
+
+    def create_license(self, body: dict, actor: dict) -> dict:
+        """来源馆为某读本指定出版版的若干自有页面登记复制许可。"""
+        reader_id = body.get("reader_id")
+        if not reader_id:
+            raise ApiError(400, "reader_id_required", "需提供 reader_id")
+        library = str(body.get("library") or actor.get("library") or "").strip()
+        if not library:
+            raise ApiError(400, "library_required", "许可须由来源馆登记")
+        purpose = str(body.get("purpose") or "").strip()
+        if not purpose:
+            raise ApiError(400, "purpose_required", "许需注明用途")
+        total = opt_pos_int(body.get("total_units"), "total_units")
+        raw_pages = body.get("pages") or body.get("page_ids")
+        if not isinstance(raw_pages, list) or not raw_pages:
+            raise ApiError(400, "pages_required", "需给出该馆许可覆盖的页面")
+        page_ids = []
+        for raw in raw_pages:
+            pid = raw.get("page_id") if isinstance(raw, dict) else raw
+            if not pid:
+                raise ApiError(400, "page_id_required", "pages 项需 page_id")
+            page_ids.append(str(pid))
+        if len(set(page_ids)) != len(page_ids):
+            raise ApiError(400, "duplicate_page", "同一页在许可中被重复列出")
+        _reader, _ver, pages = self._version_pages(
+            reader_id, body.get("version_no"))
+        missing = [p for p in page_ids if p not in pages]
+        if missing:
+            raise ApiError(409, "page_not_in_edition",
+                           "许可所列页面不在该出版版中",
+                           details={"page_ids": missing})
+        foreign = [p for p in page_ids
+                   if pages[p]["origin_library"] != library]
+        if foreign:
+            raise ApiError(409, "page_other_library",
+                           "许可只能登记本馆来源的页面",
+                           details={"page_ids": foreign,
+                                    "origin_libraries": {
+                                        p: pages[p]["origin_library"]
+                                        for p in foreign}})
+        lid = body.get("license_id") or new_id("lic")
+        if lid in self.licenses:
+            raise ApiError(409, "license_exists", f"许可编号 {lid} 已存在")
+        lic = {"id": lid, "library": library, "reader_id": reader_id,
+               "version_no": _ver["version_no"], "purpose": purpose,
+               "pages": sorted(page_ids), "total_units": total,
+               "withdrawal": {"state": "none", "requested_at": None,
+                              "requested_by": None, "effective_at": None},
+               "created_at": now_iso(), "created_by": actor["id"]}
+        self.licenses[lid] = lic
+        self._append_event("copy_license_registered", "license", lid, actor,
+                           {"license_id": lid, "reader_id": reader_id,
+                            "version_no": lic["version_no"],
+                            "library": library, "purpose": purpose,
+                            "pages": lic["pages"],
+                            "total_units": total},
+                           {"license": lic})
+        return self.license_view(lid)
+
+    def _license_batches(self, lid: str, unresolved_only=False) -> list[dict]:
+        out = []
+        for b in self.batches.values():
+            if any(it["license_id"] == lid for it in b["items"]):
+                if unresolved_only and b["state"] in ("printed", "cancelled"):
+                    continue
+                out.append(b)
+        return sorted(out, key=lambda b: (b["created_at"], b["batch_no"]))
+
+    def _license_usage(self, lic: dict) -> dict:
+        """已印扣额与在途占额都由批次逐页归属推导，查询时始终可对账。"""
+        used = held = 0
+        for b in self._license_batches(lic["id"]):
+            copies = sum(it["copies"] for it in b["items"]
+                         if it["license_id"] == lic["id"])
+            if b["state"] == "printed":
+                used += copies
+            elif b["state"] in ("pending", "queued"):
+                held += copies
+        free = lic["total_units"] - used - held
+        return {"used_units": used, "held_units": held, "free_units": free}
+
+    def _planning_licenses(self) -> dict[str, dict]:
+        out = {}
+        for lid, lic in self.licenses.items():
+            if lic["withdrawal"]["state"] in ("processing", "effective"):
+                continue    # 撤回受理后不再参与新配额
+            use = self._license_usage(lic)
+            out[lid] = {"id": lid, "reader_id": lic["reader_id"],
+                        "version_no": lic["version_no"],
+                        "purpose": lic["purpose"], "pages": lic["pages"],
+                        "total_units": lic["total_units"],
+                        "used_units": use["used_units"],
+                        "held_units": use["held_units"],
+                        "withdrawn": False}
+        return out
+
+    def _order_batches(self, order_id: str) -> list[dict]:
+        return sorted([b for b in self.batches.values()
+                       if b["order_id"] == order_id],
+                      key=lambda b: (b["created_at"], b["batch_no"]))
+
+    @staticmethod
+    def _item_totals(batch: dict, state_filter: set[str] | None = None) -> dict:
+        out = {}
+        if state_filter is not None and batch["state"] not in state_filter:
+            return out
+        for it in batch["items"]:
+            out[it["page_id"]] = out.get(it["page_id"], 0) + it["copies"]
+        return out
+
+    def _order_state(self, order: dict) -> dict:
+        printed = {}
+        in_flight = {}
+        for b in self._order_batches(order["id"]):
+            if b["state"] == "printed":
+                for pg, n in self._item_totals(b).items():
+                    printed[pg] = printed.get(pg, 0) + n
+            elif b["state"] in ("pending", "queued"):
+                for pg, n in self._item_totals(b).items():
+                    in_flight[pg] = in_flight.get(pg, 0) + n
+        pending, rows = {}, []
+        for pg, want in sorted(order["requested"].items()):
+            p, f = printed.get(pg, 0), in_flight.get(pg, 0)
+            left = want - p - f
+            pending[pg] = left
+            rows.append({"page_id": pg, "requested": want, "printed": p,
+                         "in_flight": f, "pending": left})
+        return {"pages": rows, "pending": dict(pending),
+                "printed": printed, "in_flight": in_flight}
+
+    def _plan_now(self) -> tuple[dict, set[str]]:
+        orders = []
+        for o in self.orders.values():
+            st = self._order_state(o)
+            rem = [(pg, n) for pg, n in st["pending"].items() if n > 0]
+            orders.append({"id": o["id"], "seq": o["seq"],
+                           "reader_id": o["reader_id"],
+                           "version_no": o["version_no"],
+                           "purpose": o["purpose"], "remainder": rem})
+        return plan_allocations(orders, self._planning_licenses(), set())
+
+    def order_view(self, oid: str) -> dict:
+        order = copy.deepcopy(self.get_order(oid))
+        st = self._order_state(self.get_order(oid))
+        alloc, waitlisted = self._plan_now()
+        order["page_state"] = st["pages"]
+        order["pending_copies"] = sum(st["pending"].values())
+        order["in_flight_copies"] = sum(st["in_flight"].values())
+        order["printed_copies"] = sum(st["printed"].values())
+        order["requested_copies"] = sum(order["requested"].values())
+        order["waitlisted"] = oid in waitlisted
+        order["reservations"] = alloc.get(oid, [])
+        order["batches"] = [self._batch_view(b) for b in
+                            self._order_batches(oid)]
+        order["accounting"] = {
+            "requested": order["requested_copies"],
+            "printed": order["printed_copies"],
+            "in_flight": order["in_flight_copies"],
+            "pending": order["pending_copies"],
+            "balanced": order["requested_copies"] ==
+            order["printed_copies"] + order["in_flight_copies"]
+            + order["pending_copies"]}
+        return order
+
+    def license_view(self, lid: str) -> dict:
+        lic = copy.deepcopy(self.get_license(lid))
+        use = self._license_usage(self.get_license(lid))
+        alloc, _wl = self._plan_now()
+        reserved = sum(a["copies"] for rows in alloc.values() for a in rows
+                       if a["license_id"] == lid)
+        lic["used_units"] = use["used_units"]
+        lic["held_units"] = use["held_units"]
+        lic["free_units"] = use["free_units"]
+        lic["reserved_units"] = reserved
+        lic["uncommitted_units"] = use["free_units"] - reserved
+        lic["withdrawal_state"] = lic["withdrawal"]["state"]
+        lic["batches"] = [self._batch_view(b) for b in
+                          self._license_batches(lid)]
+        return lic
+
+    def create_order(self, body: dict, actor: dict) -> dict:
+        """选定读本、版号、用途与各页正整数份数；按接收先后编入配额竞争。"""
+        reader_id = body.get("reader_id")
+        if not reader_id:
+            raise ApiError(400, "reader_id_required", "需提供 reader_id")
+        purpose = str(body.get("purpose") or "").strip()
+        if not purpose:
+            raise ApiError(400, "purpose_required", "需注明用途")
+        raw_pages = body.get("pages")
+        if not isinstance(raw_pages, list) or not raw_pages:
+            raise ApiError(400, "pages_required",
+                           "需给出每页份数（正整数）")
+        _reader, _ver, pages = self._version_pages(
+            reader_id, body.get("version_no"))
+        requested = {}
+        for raw in raw_pages:
+            if not isinstance(raw, dict) or not raw.get("page_id"):
+                raise ApiError(400, "bad_page", "pages 项需 page_id")
+            pg = str(raw["page_id"])
+            n = opt_pos_int(raw.get("copies"), "copies")
+            if pg in requested:
+                raise ApiError(400, "duplicate_page", "同一页被重复列出")
+            if pg not in pages:
+                raise ApiError(409, "page_not_in_edition",
+                               f"页面 {pg} 不在该出版版中")
+            requested[pg] = n
+        oid = body.get("order_id") or new_id("order")
+        if oid in self.orders:
+            raise ApiError(409, "order_exists", f"订单编号 {oid} 已存在")
+        seq = max((o["seq"] for o in self.orders.values()), default=0) + 1
+        order = {"id": oid, "seq": seq, "reader_id": reader_id,
+                 "version_no": _ver["version_no"], "purpose": purpose,
+                 "requested": requested,
+                 "created_at": now_iso(), "created_by": actor["id"]}
+        self.orders[oid] = order
+        self._append_event("copy_order_created", "order", oid, actor,
+                           {"order_id": oid, "seq": seq, "reader_id": reader_id,
+                            "version_no": order["version_no"],
+                            "purpose": purpose,
+                            "pages": [{"page_id": p, "copies": n}
+                                      for p, n in sorted(requested.items())]},
+                           {"order": order})
+        return self.order_view(oid)
+
+    # ---- 送印批次 -------------------------------------------------------
+
+    def _batch_content(self, body: dict, order: dict) -> dict:
+        raw_items = body.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ApiError(400, "items_required", "items 必须是非空列表")
+        items = []
+        for it in raw_items:
+            if not isinstance(it, dict):
+                raise ApiError(400, "bad_item", "items 项必须是对象")
+            pg = str(it.get("page_id") or "")
+            lid = str(it.get("license_id") or "")
+            copies = opt_pos_int(it.get("copies"), "copies")
+            if not pg or not lid:
+                raise ApiError(400, "item_incomplete",
+                               "items 项需 page_id 与 license_id")
+            items.append({"page_id": pg, "license_id": lid, "copies": copies})
+        items.sort(key=lambda x: (x["page_id"], x["license_id"]))
+        content = {"order_id": order["id"],
+                   "reader_id": order["reader_id"],
+                   "version_no": order["version_no"],
+                   "purpose": order["purpose"], "items": items}
+        return {"content": content, "hash": sha256(content)}
+
+    def _check_batch_reservation(self, order: dict, items: list[dict]):
+        alloc, _wl = self._plan_now()
+        reserved = {}
+        for a in alloc.get(order["id"], []):
+            key = (a["page_id"], a["license_id"])
+            reserved[key] = reserved.get(key, 0) + a["copies"]
+        seen = {}
+        for it in items:
+            key = (it["page_id"], it["license_id"])
+            seen[key] = seen.get(key, 0) + it["copies"]
+            lic = self.licenses.get(it["license_id"])
+            if lic is None:
+                raise ApiError(409, "license_not_found",
+                               f"许可 {it['license_id']} 不存在")
+            if lic["reader_id"] != order["reader_id"] or \
+                    lic["version_no"] != order["version_no"] or \
+                    lic["purpose"] != order["purpose"]:
+                raise ApiError(409, "license_not_for_order",
+                               "许可与订单的读本/版号/用途不一致")
+            if it["page_id"] not in lic["pages"]:
+                raise ApiError(409, "page_not_licensed",
+                               "该页不在许可覆盖范围内")
+            if lic["withdrawal"]["state"] in ("processing", "effective"):
+                raise ApiError(409, "license_withdrawing",
+                               "该许可撤回受理后不得再登记新批次")
+        over = [{"page_id": p, "license_id": l, "requested": n,
+                 "reserved": reserved.get((p, l), 0)}
+                for (p, l), n in sorted(seen.items())
+                if n > reserved.get((p, l), 0)]
+        if over:
+            raise ApiError(409, "batch_exceeds_reservation",
+                           "送印页次超出该订单已保留的许可配额",
+                           details={"items": over})
+
+    def _print_payload(self, batch: dict) -> dict:
+        return {"batch_no": batch["batch_no"],
+                "order_id": batch["order_id"],
+                "reader_id": batch["reader_id"],
+                "version_no": batch["version_no"],
+                "purpose": batch["purpose"],
+                "items": [{"page_id": it["page_id"],
+                           "copies": it["copies"]}
+                          for it in batch["items"]]}
+
+    def _apply_print_state(self, batch: dict, pstate: str, actor: dict,
+                          pview: dict | None = None) -> bool:
+        """把印务端给出的状态落到馆务端；返回是否有变化。"""
+        pview = pview or {}
+        target = {"queued": "queued", "printed": "printed",
+                  "cancelled": "cancelled"}.get(pstate)
+        if target is None:
+            return False
+        if batch["state"] == target:
+            batch["print_last_checked"] = now_iso()
+            if target == "printed" and not batch.get("started_at"):
+                batch["started_at"] = pview.get("started_at")
+            return False
+        if batch["state"] in ("printed", "cancelled"):
+            # 已确认的历史不因重送/重查改变
+            return False
+        batch["state"] = target
+        batch["print_state"] = pstate
+        batch["print_last_checked"] = now_iso()
+        if target == "printed":
+            batch["started_at"] = pview.get("started_at") or now_iso()
+        if target == "cancelled":
+            batch["cancelled_at"] = pview.get("cancelled_at") or now_iso()
+        self._append_event(
+            {"queued": "print_batch_queued_acked",
+             "printed": "print_batch_printed_confirmed",
+             "cancelled": "print_batch_cancelled_confirmed"}[target],
+            "print_batch", batch["batch_no"], actor,
+            {"batch_no": batch["batch_no"], "state": target,
+             "items": batch["items"]},
+            {"print_batch": batch})
+        return True
+
+    def register_print_batch(self, body: dict, actor: dict) -> dict:
+        """
+        馆员自订单已保留配额中选择页次送印。编号幂等：同号同请求返回原批次
+        及进度；改动请求内容拒绝；停印后重送不会重新排队。
+        """
+        batch_no = str(body.get("batch_no") or "").strip()
+        if not batch_no:
+            raise ApiError(400, "batch_no_required", "需提供批次编号")
+        oid = body.get("order_id")
+        if not oid:
+            raise ApiError(400, "order_id_required", "需提供 order_id")
+        order = self.get_order(oid)
+        built = self._batch_content(body, order)
+        content, chash = built["content"], built["hash"]
+        existing = self.batches.get(batch_no)
+        if existing:
+            # 停印先到（墓碑）或已停印：绝不重新排队，重送只得到原结果。
+            if existing.get("tombstone") or existing["state"] == "cancelled":
+                out = self._batch_view(existing)
+                if existing["content_hash"] == chash:
+                    out["idempotent_replay"] = True
+                out["note"] = "该编号已停印（停印先于送印或已确认），不会重新排队"
+                return out
+            if existing["content_hash"] != chash:
+                raise ApiError(409, "batch_no_reused",
+                               "该批次编号已登记另一份请求，内容不得改动",
+                               details={"batch_no": batch_no,
+                                        "state": existing["state"]})
+            self._reconcile_one(existing, actor)
+            out = self._batch_view(existing)
+            out["idempotent_replay"] = True
+            return out
+        # 许可与配额校验必须在登记占额之前完成
+        self._check_batch_reservation(order, content["items"])
+        batch = {
+            "batch_no": batch_no, "content_hash": chash,
+            "order_id": order["id"], "reader_id": order["reader_id"],
+            "version_no": order["version_no"], "purpose": order["purpose"],
+            "items": content["items"], "state": "pending",
+            "print_state": None, "cancel_requested": False,
+            "created_at": now_iso(), "print_last_checked": None,
+            "started_at": None, "cancelled_at": None,
+            "created_by": actor["id"],
+        }
+        self.batches[batch_no] = batch
+        self._append_event("print_batch_registered", "print_batch", batch_no,
+                           actor, {"batch_no": batch_no,
+                                   "order_id": order["id"],
+                                   "items": batch["items"],
+                                   "version_no": batch["version_no"]},
+                           {"print_batch": batch})
+        try:
+            pview = self.print_client.submit_batch(self._print_payload(batch))
+        except PrintUnreachable:
+            out = self._batch_view(batch)
+            out["print_reachable"] = False
+            out["note"] = "印务端不可达；页次保持占额，恢复后 reconcile 可查实结果"
+            return out
+        except ApiError:
+            batch["state"] = "rejected"
+            self._append_event("print_batch_rejected", "print_batch", batch_no,
+                               actor, {"batch_no": batch_no},
+                               {"print_batch": batch})
+            raise
+        self._apply_print_state(batch, pview.get("state", "queued"),
+                                actor, pview)
+        out = self._batch_view(batch)
+        out["print_reachable"] = True
+        return out
+
+    def _reconcile_one(self, batch: dict, actor: dict, errors=None) -> bool:
+        """查询/补送单个批次；返回是否与印务端恢复通信。"""
+        errors = errors if errors is not None else []
+        try:
+            if batch["cancel_requested"]:
+                pview = self.print_client.cancel_batch(
+                    batch["batch_no"], "license_or_request_cancelled")
+                self._apply_print_state(batch, pview.get("state", "cancelled"),
+                                        actor, pview)
+                return True
+            if batch["state"] == "pending":
+                pview = self.print_client.submit_batch(
+                    self._print_payload(batch))
+                self._apply_print_state(batch, pview.get("state", "queued"),
+                                        actor, pview)
+                return True
+            pview = self.print_client.get_batch(batch["batch_no"])
+            if pview is None:
+                # 印务端从未收到：补送（同号同内容幂等，不会重复占额）
+                pview = self.print_client.submit_batch(
+                    self._print_payload(batch))
+            self._apply_print_state(batch, pview.get("state", "queued"),
+                                    actor, pview)
+            return True
+        except PrintUnreachable as exc:
+            errors.append({"batch_no": batch["batch_no"],
+                           "reason": "print_unreachable", "detail": str(exc)})
+            return False
+        except ApiError as exc:
+            if exc.code == "batch_already_printed":
+                # 印务端已开印：停印晚到，以开印为准
+                try:
+                    pview = self.print_client.get_batch(batch["batch_no"])
+                    if pview:
+                        self._apply_print_state(batch, pview["state"],
+                                                actor, pview)
+                        return True
+                except (PrintUnreachable, ApiError):
+                    pass
+            errors.append({"batch_no": batch["batch_no"],
+                           "reason": exc.code, "detail": exc.message})
+            return True
+
+    def reconcile_print_batches(self, body: dict, actor: dict,
+                                batch_no: str | None = None) -> dict:
+        targets = [self.batches[batch_no]] if batch_no else \
+            [b for b in self.batches.values()
+             if b["state"] in ("pending", "queued") and not b["cancel_requested"]]
+        if batch_no and self.batches[batch_no]["cancel_requested"]:
+            targets = [self.batches[batch_no]]
+        # 撤回处理中涉及的全部批次也要重查
+        if not batch_no:
+            targets = [b for b in self.batches.values()
+                       if b["state"] in ("pending", "queued")]
+        targets.sort(key=lambda b: b["batch_no"])
+        errors, checked = [], []
+        for b in targets:
+            before_state = b["state"]
+            ok = self._reconcile_one(b, actor, errors)
+            checked.append({"batch_no": b["batch_no"], "before": before_state,
+                            "after": b["state"],
+                            "print_reachable": ok})
+        finalized = self._finalize_withdrawals(actor)
+        return {"checked": checked, "count": len(checked),
+                "print_reachable": all(c["print_reachable"] for c in checked)
+                if checked else True,
+                "errors": errors,
+                "licenses_finalized": finalized,
+                "batches": [self._batch_view(b) for b in targets],
+                "withdrawals": [self.license_view(lid)
+                                for lid in self.licenses
+                                if self.licenses[lid]["withdrawal"]["state"]
+                                == "processing"]}
+
+    def _batch_view(self, batch: dict) -> dict:
+        per_license = {}
+        for it in batch["items"]:
+            ent = per_license.setdefault(it["license_id"], {
+                "license_id": it["license_id"], "copies": 0, "pages": []})
+            ent["copies"] += it["copies"]
+            ent["pages"].append({"page_id": it["page_id"],
+                                 "copies": it["copies"]})
+        out = {k: batch.get(k) for k in
+               ("batch_no", "order_id", "reader_id", "version_no", "purpose",
+                "state", "print_state", "cancel_requested", "created_at",
+                "started_at", "cancelled_at", "print_last_checked")}
+        out["items"] = copy.deepcopy(batch["items"])
+        out["licenses"] = sorted(per_license.values(),
+                                 key=lambda x: x["license_id"])
+        out["progress"] = {"state": batch["state"],
+                           "started": batch["state"] == "printed",
+                           "cancelled": batch["state"] == "cancelled",
+                           "resolved": batch["state"] in ("printed",
+                                                          "cancelled")}
+        out["copies"] = sum(it["copies"] for it in batch["items"])
+        return out
+
+    def batch_view(self, batch_no: str) -> dict:
+        if batch_no not in self.batches:
+            raise ApiError(404, "print_batch_not_found",
+                           f"批次 {batch_no} 不存在")
+        return self._batch_view(self.batches[batch_no])
+
+    def stop_print_batch(self, batch_no: str, body: dict, actor: dict) -> dict:
+        """馆员停印排队批次：以印务端先成立的操作为准，恢复通信后可查实。"""
+        batch = self.batches.get(batch_no)
+        if batch is None:
+            raise ApiError(404, "print_batch_not_found",
+                           f"批次 {batch_no} 不存在")
+        if batch["state"] in ("printed", "cancelled"):
+            return self._batch_view(batch)
+        batch["cancel_requested"] = True
+        errors = []
+        reachable = self._reconcile_one(batch, actor, errors)
+        out = self._batch_view(batch)
+        out["print_reachable"] = reachable
+        if errors:
+            out["errors"] = errors
+        self._finalize_withdrawals(actor)
+        return out
+
+    # ---- 撤回 -----------------------------------------------------------
+
+    def withdraw_license(self, lid: str, body: dict, actor: dict) -> dict:
+        """
+        来源馆撤回许可：受理后立即停止新批次。已送出的相关批次在印务端
+        以开印/停印谁先成立为准；不可达时保持「处理中」，恢复后收敛。
+        """
+        lic = self.get_license(lid)
+        library = str(body.get("library") or actor.get("library") or "").strip()
+        if not library or library != lic["library"]:
+            raise ApiError(403, "not_license_owner",
+                           "只有该许可的来源馆可以撤回")
+        wd = lic["withdrawal"]
+        if wd["state"] == "processing":
+            self._resolve_withdrawal_batches(lic, actor)
+            self._finalize_withdrawal(lic, actor)
+            return self.license_view(lid)
+        if wd["state"] == "effective":
+            return self.license_view(lid)
+        wd.update({"state": "processing", "requested_at": now_iso(),
+                   "requested_by": actor["id"], "reason":
+                   str(body.get("reason", ""))})
+        related = self._license_batches(lid, unresolved_only=True)
+        for b in related:
+            b["cancel_requested"] = True
+        self._append_event("license_withdrawal_requested", "license", lid,
+                           actor, {"license_id": lid,
+                                   "batches": [b["batch_no"] for b in related]},
+                           {"license": lic,
+                            "print_batch": [copy.deepcopy(b) for b in related]})
+        self._resolve_withdrawal_batches(lic, actor)
+        self._finalize_withdrawal(lic, actor)
+        return self.license_view(lid)
+
+    def _resolve_withdrawal_batches(self, lic: dict, actor: dict,
+                                    errors: list | None = None) -> bool:
+        reachable = True
+        for b in self._license_batches(lic["id"], unresolved_only=True):
+            b["cancel_requested"] = True
+            if not self._reconcile_one(b, actor, errors):
+                reachable = False
+        return reachable
+
+    def _finalize_withdrawal(self, lic: dict, actor: dict) -> bool:
+        if lic["withdrawal"]["state"] != "processing":
+            return False
+        if self._license_batches(lic["id"], unresolved_only=True):
+            return False
+        lic["withdrawal"]["state"] = "effective"
+        lic["withdrawal"]["effective_at"] = now_iso()
+        self._append_event("license_withdrawal_effective", "license",
+                           lic["id"], actor,
+                           {"license_id": lic["id"],
+                            "used_units": self._license_usage(lic)["used_units"]},
+                           {"license": lic})
+        return True
+
+    def _finalize_withdrawals(self, actor: dict) -> list[str]:
+        done = []
+        for lid, lic in self.licenses.items():
+            if lic["withdrawal"]["state"] == "processing" and \
+                    self._finalize_withdrawal(lic, actor):
+                done.append(lid)
+        return done
+
+    def copy_accounting_view(self) -> dict:
+        """同一时点读取：订单余量、许可占额、已印扣额全部由批次推导并对账。"""
+        alloc, waitlisted = self._plan_now()
+        licenses = []
+        for lid in sorted(self.licenses):
+            lv = self.license_view(lid)
+            licenses.append({
+                "license_id": lid, "library": lv["library"],
+                "reader_id": lv["reader_id"],
+                "version_no": lv["version_no"], "purpose": lv["purpose"],
+                "total_units": lv["total_units"],
+                "used_units": lv["used_units"],
+                "held_units": lv["held_units"],
+                "reserved_units": lv["reserved_units"],
+                "free_units": lv["free_units"],
+                "uncommitted_units": lv["uncommitted_units"],
+                "withdrawal_state": lv["withdrawal_state"]})
+        orders = []
+        for oid in sorted(self.orders, key=lambda x: self.orders[x]["seq"]):
+            ov = self.order_view(oid)
+            orders.append({
+                "order_id": oid, "seq": ov["seq"],
+                "reader_id": ov["reader_id"],
+                "version_no": ov["version_no"], "purpose": ov["purpose"],
+                "requested": ov["requested_copies"],
+                "printed": ov["printed_copies"],
+                "in_flight": ov["in_flight_copies"],
+                "pending": ov["pending_copies"],
+                "waitlisted": ov["waitlisted"],
+                "reserved": sum(a["copies"] for a in ov["reservations"]),
+                "balanced": ov["accounting"]["balanced"]})
+        held_by_batch = sum(sum(it["copies"] for it in b["items"])
+                            for b in self.batches.values()
+                            if b["state"] in ("pending", "queued"))
+        used_by_batch = sum(sum(it["copies"] for it in b["items"])
+                            for b in self.batches.values()
+                            if b["state"] == "printed")
+        problems = []
+        for row in licenses:
+            if row["used_units"] + row["held_units"] + row["reserved_units"] \
+                    + row["uncommitted_units"] != row["total_units"]:
+                problems.append({"license_id": row["license_id"],
+                                 "reason": "license_units_unbalanced"})
+            if row["uncommitted_units"] < 0:
+                problems.append({"license_id": row["license_id"],
+                                 "reason": "license_over_reserved"})
+        for row in orders:
+            if not row["balanced"]:
+                problems.append({"order_id": row["order_id"],
+                                 "reason": "order_units_unbalanced"})
+        if sum(r["held_units"] for r in licenses) < held_by_batch:
+            problems.append({"reason": "held_not_attributed"})
+        if sum(r["used_units"] for r in licenses) < used_by_batch:
+            problems.append({"reason": "printed_not_attributed"})
+        return {"licenses": licenses, "orders": orders,
+                "batches_held_copies": held_by_batch,
+                "batches_printed_copies": used_by_batch,
+                "waitlisted_order_ids": sorted(waitlisted),
+                "consistent": not problems,
+                "problems": problems,
+                "ts": now_iso()}
+
     # ---- 读模型 ---------------------------------------------------------
 
     def reader_view(self, rid: str) -> dict:
@@ -2246,6 +3173,19 @@ ROUTES = [
     ("GET", r"^/api/errata/(?P<id>[^/]+)$", "get_erratum"),
     ("POST", r"^/api/errata/(?P<id>[^/]+)/sign$", "sign_erratum"),
     ("POST", r"^/api/errata/publish$", "publish_errata"),
+    ("POST", r"^/api/licenses$", "create_license"),
+    ("GET", r"^/api/licenses$", "list_licenses"),
+    ("GET", r"^/api/licenses/(?P<id>[^/]+)$", "get_license"),
+    ("POST", r"^/api/licenses/(?P<id>[^/]+)/withdraw$", "withdraw_license"),
+    ("POST", r"^/api/orders$", "create_order"),
+    ("GET", r"^/api/orders$", "list_orders"),
+    ("GET", r"^/api/orders/(?P<id>[^/]+)$", "get_order"),
+    ("POST", r"^/api/orders/(?P<id>[^/]+)/batches$", "register_print_batch"),
+    ("GET", r"^/api/print/batches$", "list_print_batches"),
+    ("GET", r"^/api/print/batches/(?P<no>[^/]+)$", "get_print_batch"),
+    ("POST", r"^/api/print/batches/(?P<no>[^/]+)/stop$", "stop_print_batch"),
+    ("POST", r"^/api/print/reconcile$", "reconcile_print"),
+    ("GET", r"^/api/copy-accounting$", "copy_accounting"),
     ("GET", r"^/api/events$", "list_events"),
     ("GET", r"^/api/verify$", "verify"),
     ("GET", r"^/api/health$", "health"),
@@ -2321,6 +3261,10 @@ class Handler(BaseHTTPRequestHandler):
                 "lists": len(self.store.lists),
                 "readers": len(self.store.readers),
                 "errata": len(self.store.errata),
+                "licenses": len(self.store.licenses),
+                "orders": len(self.store.orders),
+                "print_batches": len(self.store.batches),
+                "print_url": self.store.print_client.base_url,
                 "events": len(self.store.events)}
 
     def register_leaf(self, p, body, qs):
@@ -2438,6 +3382,69 @@ class Handler(BaseHTTPRequestHandler):
     def publish_errata(self, p, body, qs):
         return self.store.publish_errata(body, req_actor(body, qs))
 
+    def create_license(self, p, body, qs):
+        return self.store.create_license(body, req_actor(body, qs))
+
+    def list_licenses(self, p, body, qs):
+        items = []
+        for lid in sorted(self.store.licenses):
+            lic = self.store.licenses[lid]
+            if "reader" in qs and lic["reader_id"] not in qs["reader"]:
+                continue
+            if "library" in qs and lic["library"] not in qs["library"]:
+                continue
+            items.append(self.store.license_view(lid))
+        return {"items": items, "count": len(items)}
+
+    def get_license(self, p, body, qs):
+        return self.store.license_view(p["id"])
+
+    def withdraw_license(self, p, body, qs):
+        return self.store.withdraw_license(p["id"], body, req_actor(body, qs))
+
+    def create_order(self, p, body, qs):
+        return self.store.create_order(body, req_actor(body, qs))
+
+    def list_orders(self, p, body, qs):
+        items = []
+        for oid in sorted(self.store.orders,
+                          key=lambda x: self.store.orders[x]["seq"]):
+            order = self.store.orders[oid]
+            if "reader" in qs and order["reader_id"] not in qs["reader"]:
+                continue
+            items.append(self.store.order_view(oid))
+        return {"items": items, "count": len(items)}
+
+    def get_order(self, p, body, qs):
+        return self.store.order_view(p["id"])
+
+    def register_print_batch(self, p, body, qs):
+        body = dict(body, order_id=p["id"])
+        return self.store.register_print_batch(body, req_actor(body, qs))
+
+    def list_print_batches(self, p, body, qs):
+        items = []
+        for no in sorted(self.store.batches):
+            b = self.store.batches[no]
+            if "order" in qs and b["order_id"] not in qs["order"]:
+                continue
+            if "state" in qs and b["state"] not in qs["state"]:
+                continue
+            items.append(self.store._batch_view(b))
+        return {"items": items, "count": len(items)}
+
+    def get_print_batch(self, p, body, qs):
+        return self.store.batch_view(p["no"])
+
+    def stop_print_batch(self, p, body, qs):
+        return self.store.stop_print_batch(p["no"], body, req_actor(body, qs))
+
+    def reconcile_print(self, p, body, qs):
+        return self.store.reconcile_print_batches(body, req_actor(body, qs))
+
+    def copy_accounting(self, p, body, qs):
+        return self.store.copy_accounting_view()
+
     def list_events(self, p, body, qs):
         events = self.store.events
         if "type" in qs:
@@ -2463,9 +3470,13 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--data", default="./data", help="数据目录（事件日志与快照）")
+    ap.add_argument("--print-url", default="",
+                    help="印务端基地址，如 http://127.0.0.1:8001；留空表示未配置")
+    ap.add_argument("--print-timeout", type=float, default=3.0)
     args = ap.parse_args()
 
     store = Store(os.path.abspath(args.data))
+    store.print_client = PrintClient(args.print_url, args.print_timeout)
     Handler.store = store
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"修复服务已启动: http://{args.host}:{args.port}")
