@@ -241,6 +241,406 @@ def solve_correctable(leaves_by_id: dict, entries: list[dict],
 
 
 # ---------------------------------------------------------------------------
+# 数字读本 / 联合勘误：纯逻辑辅助
+#
+# 读本每页的行带一个稳定的行键 key（起始为 l1,l2,...）。勘误位置一律表达为
+# 「底稿页 + 页内行号（1 起）」，插入用行间位置(before/after + 行号)；
+# 行键只在读本内部使用，用于跨版本判断“同一条原行”，因此其他改动造成
+# 行号平移时旧签认仍然适用，而原行被改写/删除后即便补回相同文字也会失效。
+# ---------------------------------------------------------------------------
+
+def _side_body_lines(side: dict, text) -> list[str]:
+    """把某面提交的转录拆成逐行文本；两面共用一个 lines 列表时按面边界切片。"""
+    if isinstance(text, list):
+        return [("" if t is None else str(t)) for t in text]
+    if isinstance(text, str):
+        return text.split("\n")
+    return []
+
+
+def render_entry_lines(entry: dict) -> list[dict]:
+    """
+    由已装记录（绑定时的页/行/换面/逐行转录）重建该条目的连续行序列。
+    页序与换面次序取绑定记录里的 entry["pages"][].side（即按朝向排列的结果），
+    照片依据取该条目绑定时所依据的批准版本条目证据。
+    """
+    out = []
+    pages = entry.get("pages")
+    if not isinstance(pages, list) or not pages:
+        raise ApiError(409, "entry_pages_missing",
+                       f"条目 {entry.get('entry_id')} 缺少绑定页记录")
+    for pg in pages:
+        side = pg.get("side")
+        if side not in SIDES:
+            raise ApiError(409, "entry_side_bad",
+                           f"条目 {entry.get('entry_id')} 的页 {pg.get('page_no')} 缺少有效 side")
+        sec = str(pg.get("section", ""))
+        ls, le = opt_int(pg.get("line_start"), "line_start"), \
+            opt_int(pg.get("line_end"), "line_end")
+        if le < ls:
+            raise ApiError(409, "entry_range_bad",
+                           f"条目 {entry.get('entry_id')} 的页行号范围颠倒")
+        texts = _side_body_lines({"section": sec}, pg.get("lines"))
+        # 有行号前缀（如 "12v 文字"）时按编号对齐，否则按提交顺序逐行对齐
+        numbered = bool(texts) and re.match(r"^\s*\d+[rv]?\s", texts[0]) \
+            and len(texts) == le - ls + 1
+        if numbered:
+            by_no = {}
+            for t in texts:
+                m = re.match(r"^\s*(\d+)([rv]?)\s*([\s\S]*)", t)
+                if m:
+                    rel = int(m.group(1)) - ls
+                    if 0 <= rel <= le - ls:
+                        by_no[str(ls + rel)] = m.group(3).strip()
+            for no in range(ls, le + 1):
+                out.append({"side": side, "section": sec, "line_no": no,
+                            "text": by_no.get(str(no), "")})
+        else:
+            for i, t in enumerate(texts):
+                if i >= le - ls + 1:
+                    break
+                out.append({"side": side, "section": sec, "line_no": ls + i,
+                            "text": t.strip()})
+            for no in range(ls + len(texts), le + 1):
+                out.append({"side": side, "section": sec, "line_no": no,
+                            "text": ""})
+    return out
+
+
+def build_page_model(reader_version: dict) -> dict[str, dict]:
+    """底稿页模型：page -> {page_id, ordinal, lines[{key,text}], entry_id, ...}"""
+    model = {}
+    for pg in reader_version["pages"]:
+        model[pg["page_id"]] = {"page_id": pg["page_id"],
+                                "ordinal": pg["ordinal"],
+                                "lines": pg["lines"]}
+    return model
+
+
+def resolve_insertion(model: dict, ins: dict) -> dict:
+    """
+    把行间位置解析为底稿页模型中的锚点：
+      head   页首，右侧界限为当前首行键
+      tail   页尾，左侧界限为当前末行键
+      between 两行之间（left/right 均为底稿行键）
+      empty  底稿空白页的唯一位置
+    before_line=n 表示「第 n 行之前」；after_line=n 表示「第 n 行之后」。
+    页首/页尾也要求内侧那一行仍然存在且仍在边界上，因此别处若在该点
+    插入过新行，本插入点即被占用而失效。
+    """
+    page_id = ins.get("page")
+    if page_id not in model:
+        raise ApiError(409, "target_page_missing", f"底稿中不存在页 {page_id}")
+    lines = model[page_id]["lines"]
+
+    def key_at(n, field):
+        no = opt_int(n, field)
+        if no < 1 or no > len(lines):
+            raise ApiError(409, "target_line_out_of_range",
+                           f"页 {page_id} 只有 {len(lines)} 行，行间位置引用第 {no} 行")
+        return lines[no - 1]["key"]
+
+    if not lines:
+        if ins.get("before_line") in (1, "1") or \
+                ins.get("after_line") in (1, "1"):
+            return {"kind": "empty", "page": page_id, "left": None, "right": None}
+        raise ApiError(409, "target_page_empty",
+                       f"页 {page_id} 为空白页，插入位置只能写作 before_line=1")
+    if ins.get("before_line") is not None:
+        k = key_at(ins["before_line"], "before_line")
+        idx = next(i for i, x in enumerate(lines) if x["key"] == k)
+        if idx == 0:
+            return {"kind": "head", "page": page_id, "left": None, "right": k}
+        return {"kind": "between", "page": page_id,
+                "left": lines[idx - 1]["key"], "right": k}
+    if ins.get("after_line") is not None:
+        k = key_at(ins["after_line"], "after_line")
+        idx = next(i for i, x in enumerate(lines) if x["key"] == k)
+        if idx == len(lines) - 1:
+            return {"kind": "tail", "page": page_id, "left": k, "right": None}
+        return {"kind": "between", "page": page_id,
+                "left": k, "right": lines[idx + 1]["key"]}
+    raise ApiError(400, "bad_insert_position",
+                   "插入位置需含 before_line 或 after_line（可为页首/页尾）")
+
+
+def insert_slot_signature(anchor: dict) -> str:
+    kind = anchor["kind"]
+    if kind == "between":
+        return f"{anchor['page']}|between|{anchor['left']}|{anchor['right']}"
+    if kind == "head":
+        return f"{anchor['page']}|head|{anchor['right']}"
+    if kind == "tail":
+        return f"{anchor['page']}|tail|{anchor['left']}"
+    return f"{anchor['page']}|empty"
+
+
+def target_range(model: dict, tgt: dict) -> list[str]:
+    page_id = tgt.get("page")
+    if "line_start" not in tgt or "line_end" not in tgt:
+        raise ApiError(400, "bad_target",
+                       "修改目标需含 page 与 line_start/line_end")
+    ls, le = opt_int(tgt["line_start"], "line_start"), \
+        opt_int(tgt["line_end"], "line_end")
+    if ls > le:
+        raise ApiError(400, "bad_range", "目标行号起点大于终点")
+    if page_id not in model:
+        raise ApiError(409, "target_page_missing", f"底稿中不存在页 {page_id}")
+    lines = model[page_id]["lines"]
+    if le > len(lines):
+        raise ApiError(409, "target_line_out_of_range",
+                       f"页 {page_id} 只有 {len(lines)} 行，目标越界")
+    return [lines[i]["key"] for i in range(ls - 1, le)]
+
+
+def resolve_operations(operations: list[dict], base_model: dict) -> list[dict]:
+    """把「页 + 行号」操作固化为「行键 + 锚点」，供之后对照任意现行版落地。"""
+    out = []
+    for op in operations:
+        if op["op"] in ("replace", "delete"):
+            out.append({"op": op["op"], "op_id": op["op_id"],
+                        "page": op["target"]["page"],
+                        "keys": target_range(base_model, op["target"]),
+                        "lines": list(op.get("lines", []))})
+        else:
+            anchor = resolve_insertion(base_model, op)
+            out.append({"op": "insert", "op_id": op["op_id"],
+                        "page": anchor["page"], "kind": anchor["kind"],
+                        "left": anchor.get("left"), "right": anchor.get("right"),
+                        "signature": insert_slot_signature(anchor),
+                        "lines": list(op["lines"])})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 勘误依赖 / 适用性判定
+# ---------------------------------------------------------------------------
+
+def erratum_dependencies(operations: list[dict], citations: list[dict],
+                         base_model: dict) -> dict:
+    """
+    提炼一份勘误对底稿的全部依赖，提交时按底稿固化：
+      targets   {page, keys}      被修改的行范围
+      slots     {page, signature} 插入点
+      cites     {page, keys}      校证引文范围
+    """
+    resolved = resolve_operations(operations, base_model)
+    deps = {"targets": [], "slots": [], "cites": []}
+    for ro in resolved:
+        if ro["op"] in ("replace", "delete"):
+            deps["targets"].append({"page": ro["page"], "keys": ro["keys"]})
+        else:
+            deps["slots"].append({"page": ro["page"], "kind": ro["kind"],
+                                  "signature": ro["signature"],
+                                  "left": ro["left"], "right": ro["right"]})
+    for c in citations:
+        deps["cites"].append({"page": c["page"],
+                              "keys": target_range(base_model, c)})
+    return deps
+
+
+def apply_operations(base_model: dict, resolved_ops: list[dict],
+                     id_prefix: str = "") -> dict[str, dict]:
+    """
+    把已固化的操作落到任意一份含有相应行键的页模型上（纯函数）。
+    id_prefix 用于给新行键加勘误身份，避免不同勘误在同一页生成同键。
+    """
+    model = {pid: {"page_id": pid, "ordinal": pm["ordinal"],
+                   "lines": [dict(x) for x in pm["lines"]]}
+             for pid, pm in base_model.items()}
+    by_page = {}
+    for ro in resolved_ops:
+        by_page.setdefault(ro["page"], []).append(ro)
+
+    for page_id, ops in by_page.items():
+        if page_id not in model:
+            raise ApiError(409, "target_page_missing",
+                           f"现行版中不存在页 {page_id}")
+        lines = model[page_id]["lines"]
+        idx_by_key = {ln["key"]: i for i, ln in enumerate(lines)}
+
+        def pos_of(key):
+            if key not in idx_by_key:
+                raise ApiError(409, "erratum_target_lost",
+                               "现行版中已找不到勘误依赖的原行")
+            return idx_by_key[key]
+
+        # 每个底稿行位置之前要插入的内容
+        before = {}
+        after_all = []
+        replacements = {}
+        deletions = set()
+        for ro in ops:
+            if ro["op"] == "insert":
+                new_rows = [{"key": f"{page_id}.{id_prefix}{ro['op_id']}.i{j + 1}",
+                             "text": str(t)}
+                            for j, t in enumerate(ro["lines"])]
+                if ro["kind"] == "empty":
+                    if lines:
+                        raise ApiError(409, "erratum_slot_occupied",
+                                       f"页 {page_id} 已非空白页，插入点被占用")
+                    before[0] = before.get(0, []) + new_rows
+                elif ro["kind"] == "head":
+                    i = pos_of(ro["right"])
+                    before[i] = before.get(i, []) + new_rows
+                elif ro["kind"] == "tail":
+                    after_all.extend(new_rows)
+                else:
+                    i = pos_of(ro["right"])
+                    before[i] = before.get(i, []) + new_rows
+            elif ro["op"] == "replace":
+                new_rows = [{"key": f"{page_id}.{id_prefix}{ro['op_id']}.r{j + 1}",
+                             "text": str(t)}
+                            for j, t in enumerate(ro["lines"])]
+                first = pos_of(ro["keys"][0])
+                last = pos_of(ro["keys"][-1])
+                if last - first != len(ro["keys"]) - 1:
+                    raise ApiError(409, "erratum_target_split",
+                                   "被替换的原行在现行版中不再连续")
+                replacements[first] = (last, new_rows)
+            else:
+                first = pos_of(ro["keys"][0])
+                last = pos_of(ro["keys"][-1])
+                if last - first != len(ro["keys"]) - 1:
+                    raise ApiError(409, "erratum_target_split",
+                                   "被删除的原行在现行版中不再连续")
+                deletions.update(range(first, last + 1))
+
+        # 同一点既有插入又有替换/删除时，插入内容放在被替换内容之前，语义明确
+        new_lines, i = [], 0
+        while i < len(lines):
+            if i in before:
+                new_lines.extend(before[i])
+            if i in deletions:
+                i += 1
+                continue
+            if i in replacements:
+                last, rows = replacements[i]
+                new_lines.extend(rows)
+                i = last + 1
+                continue
+            new_lines.append(lines[i])
+            i += 1
+        if len(lines) in before:  # 空页定位
+            new_lines.extend(before[len(lines)])
+        new_lines.extend(after_all)
+        model[page_id]["lines"] = new_lines
+    return model
+
+
+def check_operations_conflict(resolved_or_raw: list[dict],
+                              base_model: dict) -> list[dict]:
+    """同一勘误内：替换/删除的底稿行范围不得重叠；插入点不得被占用两次。"""
+    problems = []
+    used_keys = {}
+    slots = {}
+    resolved = resolved_or_raw
+    if resolved and "keys" not in resolved[0] and "signature" not in resolved[0]:
+        resolved = resolve_operations(resolved_or_raw, base_model)
+    for ro in resolved:
+        if ro["op"] in ("replace", "delete"):
+            for k in ro["keys"]:
+                if k in used_keys:
+                    problems.append({"reason": "overlapping_target",
+                                     "op_id": ro["op_id"],
+                                     "conflicts_with": used_keys[k],
+                                     "line_key": k})
+                used_keys[k] = ro["op_id"]
+        else:
+            sig = ro["signature"]
+            if sig in slots:
+                problems.append({"reason": "duplicate_insert_slot",
+                                 "op_id": ro["op_id"],
+                                 "conflicts_with": slots[sig],
+                                 "slot": sig})
+            slots[sig] = ro["op_id"]
+    return problems
+
+
+def check_live_targets(deps: dict, live_model: dict) -> list[dict]:
+    """
+    把勘误的固化依赖对照一份现行页模型：
+      * 目标范围的原行仍须是原来的行（按行键核对）且连续；
+      * 插入点两侧原来的行仍须相邻，页首/页尾的界限行仍在边界；
+      * 引文范围的原行仍须是原来的行且连续。
+    返回失效明细；空列表表示仍适用。
+    """
+    problems = []
+    for t in deps["targets"]:
+        lines = live_model.get(t["page"], {}).get("lines")
+        if lines is None:
+            problems.append({"kind": "target", "page": t["page"],
+                             "reason": "page_missing", "keys": t["keys"]})
+            continue
+        pos = [next((i for i, ln in enumerate(lines) if ln["key"] == k), None)
+               for k in t["keys"]]
+        if any(p is None for p in pos):
+            problems.append({"kind": "target", "page": t["page"],
+                             "reason": "original_line_changed",
+                             "missing_keys": [k for k, p in zip(t["keys"], pos)
+                                              if p is None]})
+        elif pos[-1] - pos[0] != len(pos) - 1:
+            problems.append({"kind": "target", "page": t["page"],
+                             "reason": "target_not_contiguous",
+                             "keys": t["keys"]})
+    for s in deps["slots"]:
+        lines = live_model.get(s["page"], {}).get("lines")
+        if lines is None:
+            problems.append({"kind": "slot", "page": s["page"],
+                             "reason": "page_missing"})
+            continue
+        if s["kind"] == "empty":
+            if lines:
+                problems.append({"kind": "slot", "page": s["page"],
+                                 "reason": "insert_slot_occupied",
+                                 "signature": s["signature"]})
+            continue
+        if s["kind"] == "head":
+            ok = lines and lines[0]["key"] == s["right"]
+        elif s["kind"] == "tail":
+            ok = lines and lines[-1]["key"] == s["left"]
+        else:
+            li = next((i for i, ln in enumerate(lines) if ln["key"] == s["left"]), None)
+            ri = next((i for i, ln in enumerate(lines) if ln["key"] == s["right"]), None)
+            ok = li is not None and ri is not None and ri == li + 1
+        if not ok:
+            problems.append({"kind": "slot", "page": s["page"],
+                             "reason": "insert_slot_occupied",
+                             "signature": s["signature"]})
+    for c in deps["cites"]:
+        lines = live_model.get(c["page"], {}).get("lines")
+        if lines is None:
+            problems.append({"kind": "citation", "page": c["page"],
+                             "reason": "page_missing", "keys": c["keys"]})
+            continue
+        pos = [next((i for i, ln in enumerate(lines) if ln["key"] == k), None)
+               for k in c["keys"]]
+        if any(p is None for p in pos):
+            problems.append({"kind": "citation", "page": c["page"],
+                             "reason": "cited_line_changed",
+                             "missing_keys": [k for k, p in zip(c["keys"], pos)
+                                              if p is None]})
+        elif pos[-1] - pos[0] != len(pos) - 1:
+            problems.append({"kind": "citation", "page": c["page"],
+                             "reason": "citation_not_contiguous",
+                             "keys": c["keys"]})
+    return problems
+
+
+def erratum_affected_pages(erratum: dict) -> list[str]:
+    """被修改或被引用的页面（按底稿页序），每页由该页来源馆签认。"""
+    pages = set()
+    for op in erratum["operations"]:
+        if op["op"] in ("replace", "delete"):
+            pages.add(op["target"]["page"])
+        else:
+            pages.add(op["page"])
+    for c in erratum.get("citations", []):
+        pages.add(c["page"])
+    return sorted(pages)
+
+
+# ---------------------------------------------------------------------------
 # 存储：内存状态 + append-only 哈希链事件日志（可重放、可校验）
 # ---------------------------------------------------------------------------
 
@@ -254,6 +654,8 @@ class Store:
         self.leaves: dict[str, dict] = {}
         self.proposals: dict[str, dict] = {}
         self.lists: dict[str, dict] = {}
+        self.readers: dict[str, dict] = {}
+        self.errata: dict[str, dict] = {}
         self.events: list[dict] = []
         self._replay()
 
@@ -288,7 +690,8 @@ class Store:
 
     def _save_snapshot(self):
         state = {"leaves": self.leaves, "proposals": self.proposals,
-                 "lists": self.lists, "event_count": len(self.events)}
+                 "lists": self.lists, "readers": self.readers,
+                 "errata": self.errata, "event_count": len(self.events)}
         tmp = self.snapshot_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
@@ -298,6 +701,7 @@ class Store:
         """启动时优先从事件日志重放；日志缺失时退回 state.json。"""
         if os.path.exists(self.log_path):
             self.leaves, self.proposals, self.lists = {}, {}, {}
+            self.readers, self.errata = {}, {}
             self.events = []
             with open(self.log_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -315,13 +719,22 @@ class Store:
             self.leaves = state.get("leaves", {})
             self.proposals = state.get("proposals", {})
             self.lists = state.get("lists", {})
+            self.readers = state.get("readers", {})
+            self.errata = state.get("errata", {})
 
     def _apply_snapshot(self, snaps: dict):
+        """snapshots 按实体类型存放：单个实体或实体列表（同一事件变更多份时）。"""
         for t, coll in (("leaf", self.leaves),
                         ("proposal", self.proposals),
-                        ("list", self.lists)):
-            if t in snaps and snaps[t]:
-                coll[snaps[t]["id"]] = snaps[t]
+                        ("list", self.lists),
+                        ("reader", self.readers),
+                        ("erratum", self.errata)):
+            got = snaps.get(t)
+            if not got:
+                continue
+            for ent in (got if isinstance(got, list) else [got]):
+                if ent and "id" in ent:
+                    coll[ent["id"]] = ent
 
     def verify_chain(self) -> dict:
         """逐条重算哈希链，给出可核对的历史依据校验结果。"""
@@ -790,8 +1203,8 @@ class Store:
                             "proposal_id": pid,
                             "all_continuous": analysis["all_continuous"]},
                            {"list": lst, "proposal": prop,
-                            **{f"leaf:{e['leaf_id']}": self.leaves[e["leaf_id"]]
-                               for e in prop["entries"]}})
+                            "leaf": [copy.deepcopy(self.leaves[e["leaf_id"]])
+                                     for e in prop["entries"]]})
         return lst
 
     def revise_list_proposal(self, list_id: str, body: dict, actor: dict) -> dict:
@@ -918,7 +1331,8 @@ class Store:
                             "skipped": skipped,
                             "version_no": ver["version_no"]},
                            {"list": lst,
-                            **{f"leaf:{x}": self.leaves[x] for x in received}})
+                            "leaf": [copy.deepcopy(self.leaves[x])
+                                     for x in received]})
         return {"list": lst, "received": received, "skipped": skipped}
 
     def register_binding(self, list_id: str, body: dict, actor: dict) -> dict:
@@ -979,6 +1393,14 @@ class Store:
                 "entries": sorted(part_entries, key=lambda e: e["position"]),
                 "bound_at": now_iso(), "actor": actor["id"],
                 "evidence_version_no": ver["version_no"]}
+        # 实际装订记录：按本版朝向与叶修订记下翻面次序、区段、行号范围，
+        # 读本据此展开页序，不依赖日后可能被更正的实物记录。
+        ev_by_entry = {ev["entry_id"]: ev for ev in ver.get("evidence", [])}
+        for pe in part["entries"]:
+            leaf = self.leaves[pe["leaf_id"]]
+            rev = ev_by_entry.get(pe["entry_id"], {}).get("leaf_revision")
+            pe["pages"] = self._entry_src_pages(leaf, pe, {"leaf_revision": rev})
+            pe["bound_leaf_revision"] = rev
         lst["bound_parts"].append(part)
         for lid in ids:
             leaf = self.get_leaf(lid)
@@ -992,7 +1414,7 @@ class Store:
                            {"list_id": list_id, "part_id": part["part_id"],
                             "leaf_ids": ids},
                            {"list": lst,
-                            **{f"leaf:{x}": self.leaves[x] for x in ids}})
+                            "leaf": [copy.deepcopy(self.leaves[x]) for x in ids]})
         return lst
 
     def return_leaf(self, list_id: str, body: dict, actor: dict) -> dict:
@@ -1022,7 +1444,8 @@ class Store:
         self._append_event("leaf_returned", "list", list_id, actor,
                            {"list_id": list_id, "leaf_ids": returned_now},
                            {"list": lst,
-                            **{f"leaf:{x}": self.leaves[x] for x in returned_now}})
+                            "leaf": [copy.deepcopy(self.leaves[x])
+                                     for x in returned_now]})
         return lst
 
     def close_list(self, list_id: str, body: dict, actor: dict) -> dict:
@@ -1061,10 +1484,690 @@ class Store:
                            {"list_id": list_id, "released": released,
                             "reason": body.get("reason", "")},
                            {"list": lst,
-                            **{f"leaf:{x}": self.leaves[x] for x in released}})
+                            "leaf": [copy.deepcopy(self.leaves[x])
+                                     for x in released]})
         return lst
 
+    # ---- 数字读本 -------------------------------------------------------
+
+    def get_reader(self, rid: str) -> dict:
+        if rid not in self.readers:
+            raise ApiError(404, "reader_not_found", f"读本 {rid} 不存在")
+        return self.readers[rid]
+
+    def get_erratum(self, eid: str) -> dict:
+        if eid not in self.errata:
+            raise ApiError(404, "erratum_not_found", f"勘误 {eid} 不存在")
+        return self.errata[eid]
+
+    def _reader_version(self, reader: dict, version_no: int) -> dict:
+        for v in reader["versions"]:
+            if v["version_no"] == version_no:
+                return v
+        raise ApiError(404, "reader_version_not_found",
+                       f"读本 {reader['id']} 没有版本 {version_no}")
+
+    def _reader_live_version(self, reader: dict) -> dict:
+        return reader["versions"][-1]
+
+    def _sides_at_revision(self, leaf: dict, revision) -> dict:
+        """取叶在某个修订号时的两面记录（绑定/批准依据对应当时的行号与区段）。"""
+        cur = leaf.get("revision")
+        if revision is None or revision == cur:
+            return copy.deepcopy(leaf["sides"])
+        for h in reversed(leaf.get("revision_history", [])):
+            if h.get("revision") == revision:
+                return copy.deepcopy(h["sides"])
+        return copy.deepcopy(leaf["sides"])
+
+    def _entry_src_pages(self, leaf: dict, entry: dict, basis: dict) -> list[dict]:
+        """按朝向与绑定时的叶修订重建条目两面页序（翻面次序即朝向）。"""
+        sides = self._sides_at_revision(leaf, basis.get("leaf_revision"))
+        first_side, last_side = entry_pages(leaf, {"orientation": entry["orientation"]})
+        out = []
+        for s in (first_side, last_side):
+            sd = sides[s]
+            out.append({"side": s, "section": sd["section"],
+                        "line_start": sd["line_start"], "line_end": sd["line_end"]})
+        return out
+
+    def _refresh_binding_record(self, entry: dict, leaf: dict, basis: dict):
+        """
+        条目未自带装订页记录时，按批准依据生成一份并缓存回条目
+        （尚未建读本的清单也会出现在事件快照里，便于回查装订时的依据）。
+        """
+        if entry.get("pages"):
+            return
+        entry["pages"] = self._entry_src_pages(leaf, entry, basis)
+
+    def _collected_bound_entries(self, lst: dict) -> list[dict]:
+        out = []
+        for part in lst["bound_parts"]:
+            for e in sorted(part["entries"], key=lambda x: x["position"]):
+                out.append({"entry": e, "part": part})
+        out.sort(key=lambda x: x["entry"]["position"])
+        return out
+
+    def _entry_page_basis(self, lst: dict, part: dict, entry: dict) -> dict:
+        """该装订依据对应的批准版本条目证据（照片锁定快照、叶修订）。"""
+        try:
+            ver = next(v for v in lst["versions"]
+                       if v["version_no"] == part.get("evidence_version_no"))
+        except StopIteration:
+            ver = lst["versions"][-1]
+        ev = next((x for x in ver.get("evidence", [])
+                   if x["entry_id"] == entry["entry_id"]), {})
+        leaf_rev = ev.get("leaf_revision")
+        photos = ev.get("photos_locked")
+        leaf = self.leaves.get(entry["leaf_id"])
+        if leaf_rev is None and leaf is not None:
+            # 证据缺失时退回装订当时可追溯的记录：叶修订历史中不晚于装订时刻的一版
+            hist = [h for h in leaf.get("revision_history", [])
+                    if h.get("changed_at", "") <= part.get("bound_at", "")]
+            leaf_rev = hist[-1]["revision"] if hist else leaf.get("revision")
+        if photos is None and leaf is not None:
+            photos = [p for p in leaf.get("photos", [])
+                      if p.get("ts", "") <= part.get("bound_at", "")]
+            photos = copy.deepcopy(photos) if photos else []
+        return {"list_id": lst["id"],
+                "version_no": part.get("evidence_version_no", ver["version_no"]),
+                "part_id": part["part_id"],
+                "entry_id": entry["entry_id"],
+                "leaf_id": entry["leaf_id"],
+                "orientation": entry["orientation"],
+                "position": entry["position"],
+                "page_position": entry.get("page_position"),
+                "leaf_revision": leaf_rev,
+                "bound_at": part.get("bound_at"),
+                "photos_locked": copy.deepcopy(photos or [])}
+
+    def create_reader(self, body: dict, actor: dict) -> dict:
+        """
+        建读本：清单号 + 选中的已装条目 + 每面逐行转录的文字（可空白）。
+        页序、翻面次序、照片依据全部取自各条目实际装订时的记录与对应批准版本；
+        建立后的页面与依据立即冻结，实物更正/照片更新/清单关闭都不追改。
+        """
+        list_id = body.get("list_id") or body.get("release_id")
+        if not list_id:
+            raise ApiError(400, "list_id_required", "需提供 list_id（清单号）")
+        lst = self.get_list(list_id)
+        bound = self._collected_bound_entries(lst)
+        if not bound:
+            raise ApiError(409, "no_bound_entries", "该清单尚无已装订条目")
+        by_entry = {b["entry"]["entry_id"]: b for b in bound}
+
+        entry_ids = body.get("entry_ids") or body.get("selected_entries")
+        if entry_ids is None:
+            chosen = bound
+        else:
+            if not isinstance(entry_ids, list) or not entry_ids:
+                raise ApiError(400, "entry_ids_required",
+                               "entry_ids 必须是非空列表")
+            unknown = [e for e in entry_ids if e not in by_entry]
+            if unknown:
+                raise ApiError(409, "entry_not_bound",
+                               "选中的条目并非该清单已装条目",
+                               details={"entry_ids": unknown})
+            chosen = [by_entry[e] for e in entry_ids]
+            order = {b["entry"]["entry_id"]: i for i, b in enumerate(bound)}
+            chosen.sort(key=lambda b: order[b["entry"]["entry_id"]])
+        if not chosen:
+            raise ApiError(400, "entry_ids_required", "未选择任何已装条目")
+
+        submissions = body.get("pages")
+        if not isinstance(submissions, list) or len(submissions) != len(chosen):
+            raise ApiError(400, "pages_required",
+                           "pages 须为每条选中条目一页，数量与选中条目一致",
+                           details={"expected": len(chosen)})
+        for i, (sub, b) in enumerate(zip(submissions, chosen)):
+            if not isinstance(sub, dict):
+                raise ApiError(400, "bad_page", f"页提交 {i} 必须是对象")
+            if sub.get("entry_id") not in (None, b["entry"]["entry_id"]):
+                raise ApiError(400, "page_entry_mismatch",
+                               f"页提交 {i} 的条目与选择顺序不一致")
+
+        pages = []
+        ordinal = 0
+        for sub, b in zip(submissions, chosen):
+            entry, part = b["entry"], b["part"]
+            leaf = self.leaves.get(entry["leaf_id"])
+            if leaf is None:
+                raise ApiError(409, "leaf_missing",
+                               f"条目 {entry['entry_id']} 的叶片不存在")
+            basis = self._entry_page_basis(lst, part, entry)
+            # 实际装订记录的页、换面次序与行号（取绑定所依据的批准版本叶修订）
+            self._refresh_binding_record(entry, leaf, basis)
+            src_pages = entry.get("pages") or \
+                self._entry_src_pages(leaf, entry, basis)
+            if "sides" in sub:
+                side_text = sub["sides"]
+                if not isinstance(side_text, dict) or \
+                        not all(s in side_text for s in SIDES):
+                    raise ApiError(400, "sides_required",
+                                   "sides 提交须同时含 recto 与 verso")
+            else:
+                whole = sub.get("lines", [])
+                if not isinstance(whole, list):
+                    raise ApiError(400, "bad_lines", "lines 必须是字符串列表")
+                whole = ["" if t is None else str(t) for t in whole]
+                # 按装订记录里的换面/行数切片，每面各取一段
+                side_text, at = {}, 0
+                for sp in src_pages:
+                    n = sp["line_end"] - sp["line_start"] + 1
+                    side_text[sp["side"]] = whole[at:at + n]
+                    at += n
+                if at < len(whole):
+                    side_text.setdefault(src_pages[0]["side"],
+                                         []) .extend(whole[at:])
+            for sp in src_pages:
+                text = side_text.get(sp["side"], [])
+                if not isinstance(text, list):
+                    raise ApiError(400, "bad_lines", "每面 lines 必须是字符串列表")
+                task = {"side": sp["side"], "section": str(sp.get("section", "")),
+                        "line_start": sp["line_start"], "line_end": sp["line_end"],
+                        "lines": ["" if t is None else str(t) for t in text]}
+                lines = render_entry_lines({"entry_id": entry["entry_id"],
+                                            "pages": [task]})
+                ordinal += 1
+                pages.append({
+                    "page_id": new_id("page"),
+                    "ordinal": ordinal,
+                    "page_label": sub.get("label") or f"{entry.get('page_position')}/{sp['side']}",
+                    "entry_id": entry["entry_id"],
+                    "side": sp["side"],
+                    "section": str(sp.get("section", "")),
+                    "origin_library": leaf.get("library", ""),
+                    "basis": copy.deepcopy(basis),
+                    "lines": [{"key": f"v1.{ordinal}.{j + 1}", "text": ln["text"]}
+                              for j, ln in enumerate(lines)],
+                })
+
+        rid = new_id("reader")
+        doc_id = new_id("doc")
+        version = {"version_no": 1, "doc_id": doc_id,
+                   "pages": pages, "errata": [],
+                   "base_version_node": None,
+                   "created_at": now_iso(), "created_by": actor["id"]}
+        reader = {"id": rid, "manifest": str(body.get("manifest", "")),
+                  "title": str(body.get("title", "")),
+                  "list_id": lst["id"],
+                  "state": "open", "versions": [version],
+                  "publications": {}, "next_erratum_seq": 1,
+                  "created_at": now_iso(), "updated_at": now_iso()}
+        self.readers[rid] = reader
+        self._append_event("reader_created", "reader", rid, actor,
+                           {"reader_id": rid, "list_id": lst["id"],
+                            "doc_id": doc_id, "pages": len(pages),
+                            "entry_ids": [b["entry"]["entry_id"] for b in chosen]},
+                           {"reader": reader, "list": lst})
+        return reader
+
+    def _errata_of_reader(self, reader: dict) -> list[dict]:
+        return sorted([e for e in self.errata.values()
+                       if e["reader_id"] == reader["id"]],
+                      key=lambda e: e["seq"])
+
+    def _erratum_applicability(self, erratum: dict, reader: dict):
+        """返回 (失效明细, 建议重提时的页内行号位置)。"""
+        live = self._reader_live_version(reader)
+        model = build_page_model(live)
+        problems = check_live_targets(erratum["deps"], model)
+        suggestions = []
+        for p in problems:
+            pg = model.get(p.get("page")) or {}
+            lines = pg.get("lines", [])
+            idx = {}
+            for i, ln in enumerate(lines):
+                idx[ln["key"]] = i
+            if p.get("kind") == "slot":
+                anchor = next((s for s in erratum["deps"]["slots"]
+                               if s["page"] == p["page"]
+                               and s["signature"] == p.get("signature")), None)
+                if not anchor:
+                    continue
+                if anchor["kind"] == "between":
+                    left = idx.get(anchor["left"])
+                    right = idx.get(anchor["right"])
+                    can = left is not None and right is not None and right == left + 1
+                    suggestions.append({
+                        "page": p["page"], "kind": "insert",
+                        "can_relocate": can,
+                        "before_line": (right + 1) if can else None,
+                        "numbering": "按现行版页内行号；若两侧原行已不相邻则须另择位置"})
+                elif anchor["kind"] == "head":
+                    suggestions.append({"page": p["page"], "kind": "insert",
+                                        "can_relocate": True, "before_line": 1})
+                elif anchor["kind"] == "tail":
+                    suggestions.append({"page": p["page"], "kind": "insert",
+                                        "can_relocate": True,
+                                        "after_line": len(lines)})
+                else:
+                    suggestions.append({"page": p["page"], "kind": "insert",
+                                        "can_relocate": True,
+                                        "before_line": 1 if not lines else None,
+                                        "note": "该页已非空白，可改选其他空白页"})
+            else:
+                missing = p.get("missing_keys") or p.get("keys") or []
+                found = [idx[k] + 1 for k in missing if k in idx]
+                suggestions.append({
+                    "page": p["page"], "kind": p.get("kind"),
+                    "still_present_lines": found,
+                    "numbering": "按现行版页内行号；缺失的行已无法按原样引用"})
+        return problems, suggestions
+
+    def erratum_view(self, eid: str, include_deps: bool = True) -> dict:
+        erratum = self.get_erratum(eid)
+        reader = self.get_reader(erratum["reader_id"])
+        out = copy.deepcopy(erratum)
+        problems, relocate = self._erratum_applicability(erratum, reader)
+        out["applicable_now"] = not problems
+        out["applicability_problems"] = problems
+        out["invalid_ranges"] = self._invalid_ranges(problems)
+        if relocate:
+            out["relocation_hints"] = relocate
+        signed = {s["library"] for s in erratum.get("signatures", [])}
+        out["missing_signatures"] = sorted(
+            set(erratum["required_libraries"]) - signed)
+        if erratum.get("publication_no"):
+            out["state"] = "published"
+        elif problems:
+            out["state"] = "invalid"
+        elif not out["missing_signatures"]:
+            out["state"] = "signed"
+        else:
+            out["state"] = "pending"
+        if not include_deps:
+            out.pop("deps", None)
+        return out
+
+    @staticmethod
+    def _invalid_ranges(problems: list[dict]) -> list[dict]:
+        """把失效明细整理成「页 + 行范围」便于人工回查。"""
+        out = []
+        for p in problems:
+            if p.get("kind") == "slot":
+                out.append({"page": p["page"], "kind": "insert_slot",
+                            "reason": p["reason"]})
+            else:
+                out.append({"page": p["page"], "kind": p.get("kind"),
+                            "reason": p["reason"],
+                            "missing_keys": p.get("missing_keys"),
+                            "keys": p.get("keys")})
+        return out
+
+    def submit_erratum(self, body: dict, actor: dict) -> dict:
+        """
+        提交勘误：以某个已出版版为底稿，包含一页或多页的整行替换/删除/插入，
+        可附校证引文。位置以底稿页与页内行号表达，插入用行间位置。
+        同一勘误内重叠替换或争用同一插入点即拒绝；提交后内容固定。
+        """
+        rid = body.get("reader_id")
+        if not rid:
+            raise ApiError(400, "reader_id_required", "需提供 reader_id")
+        reader = self.get_reader(rid)
+        base_no = body.get("base_version")
+        if base_no is None:
+            base_no = reader["versions"][-1]["version_no"]
+        base_no = opt_int(base_no, "base_version")
+        base = self._reader_version(reader, base_no)
+        base_model = build_page_model(base)
+
+        operations_in = body.get("operations")
+        if not isinstance(operations_in, list) or not operations_in:
+            raise ApiError(400, "operations_required",
+                           "勘误需含非空 operations")
+        operations = []
+        for i, op in enumerate(operations_in):
+            if not isinstance(op, dict):
+                raise ApiError(400, "bad_operation", f"操作 {i} 必须是对象")
+            kind = op.get("op") or op.get("kind")
+            if kind not in ("replace", "delete", "insert"):
+                raise ApiError(400, "bad_op_kind",
+                               f"操作 {i} 只能是 replace/delete/insert")
+            norm = {"op_id": f"op{i + 1}", "op": kind}
+            if kind in ("replace", "delete"):
+                tgt = op.get("target")
+                if not isinstance(tgt, dict):
+                    raise ApiError(400, "bad_target", f"操作 {i} 缺 target")
+                if "page" not in tgt or "line_start" not in tgt \
+                        or "line_end" not in tgt:
+                    raise ApiError(400, "bad_target",
+                                   "target 需含 page/line_start/line_end")
+                norm["target"] = {"page": str(tgt["page"]),
+                                  "line_start": opt_int(tgt["line_start"], "line_start"),
+                                  "line_end": opt_int(tgt["line_end"], "line_end")}
+                if norm["target"]["line_start"] > norm["target"]["line_end"]:
+                    raise ApiError(400, "bad_range", "目标行号起点大于终点")
+                target_range(base_model, norm["target"])  # 存在性校验
+                if kind == "replace":
+                    rows = op.get("lines")
+                    if not isinstance(rows, list) or not rows:
+                        raise ApiError(400, "replace_lines_required",
+                                       f"操作 {i} 替换需提供非空 lines")
+                    norm["lines"] = ["" if t is None else str(t) for t in rows]
+                else:
+                    norm["lines"] = []
+            else:
+                norm["page"] = str(op.get("page") or
+                                   (op.get("target") or {}).get("page") or "")
+                if not norm["page"]:
+                    raise ApiError(400, "bad_target", f"操作 {i} 插入需提供 page")
+                norm["before_line"] = op.get("before_line")
+                norm["after_line"] = op.get("after_line")
+                if norm["before_line"] is None and norm["after_line"] is None:
+                    raise ApiError(400, "bad_insert_position",
+                                   f"操作 {i} 插入需含 before_line 或 after_line")
+                rows = op.get("lines")
+                if not isinstance(rows, list) or not rows:
+                    raise ApiError(400, "insert_lines_required",
+                                   f"操作 {i} 插入需提供非空 lines")
+                norm["lines"] = ["" if t is None else str(t) for t in rows]
+                resolve_insertion(base_model, norm)  # 锚点存在性校验
+            operations.append(norm)
+
+        # 先把操作解析为行键（含插入锚点），再检查同勘误内重叠/争用
+        resolved = resolve_operations(operations, base_model)
+        conflicts = check_operations_conflict(resolved, base_model)
+        if conflicts:
+            raise ApiError(409, "erratum_conflict",
+                           "同一勘误内的修改重叠或争用同一插入点",
+                           details={"conflicts": conflicts})
+
+        citations = []
+        for i, c in enumerate(body.get("citations") or []):
+            if not isinstance(c, dict) or not all(
+                    k in c for k in ("page", "line_start", "line_end")):
+                raise ApiError(400, "bad_citation",
+                               f"引文 {i} 需含 page/line_start/line_end")
+            ci = {"page": str(c["page"]),
+                  "line_start": opt_int(c["line_start"], "line_start"),
+                  "line_end": opt_int(c["line_end"], "line_end")}
+            if ci["line_start"] > ci["line_end"]:
+                raise ApiError(400, "bad_range", "引文行号起点大于终点")
+            target_range(base_model, ci)
+            ci["note"] = str(c.get("note", ""))
+            citations.append(ci)
+
+        deps = erratum_dependencies(operations, citations, base_model)
+        affected = erratum_affected_pages({"operations": operations,
+                                           "citations": citations})
+        origins = {}
+        for pid in affected:
+            if pid not in base_model:
+                raise ApiError(409, "target_page_missing",
+                               f"底稿中不存在页 {pid}")
+            page = next(p for p in base["pages"] if p["page_id"] == pid)
+            origins[pid] = page["origin_library"]
+
+        eid = new_id("err")
+        erratum = {"id": eid,
+                   "reader_id": rid,
+                   "seq": reader["next_erratum_seq"],
+                   "base_version": base_no,
+                   "base_doc_id": base["doc_id"],
+                   "operations": operations,
+                   "resolved_operations": resolved,
+                   "citations": citations,
+                   "deps": deps,
+                   "affected_pages": affected,
+                   "required_libraries": sorted({o for o in origins.values() if o}),
+                   "signatures": [],
+                   "publication_no": None,
+                   "published_version": None,
+                   "content_hash": sha256({"reader": rid, "base_version": base_no,
+                                           "operations": operations,
+                                           "citations": citations}),
+                   "created_by": actor["id"], "created_at": now_iso(),
+                   "updated_at": now_iso()}
+        reader["next_erratum_seq"] += 1
+        reader["updated_at"] = now_iso()
+        self.errata[eid] = erratum
+        self._append_event("erratum_submitted", "erratum", eid, actor,
+                           {"erratum_id": eid, "reader_id": rid,
+                            "base_version": base_no,
+                            "affected_pages": affected,
+                            "required_libraries": erratum["required_libraries"]},
+                           {"erratum": erratum, "reader": reader})
+        return self.erratum_view(eid)
+
+    def sign_erratum(self, eid: str, body: dict, actor: dict) -> dict:
+        """
+        由被修改/被引用页的来源馆分别签认。签认前检查当前适用性；
+        记录操作人、签认所属馆、以及当时审阅的底稿（版本与文档号）。
+        """
+        erratum = self.get_erratum(eid)
+        reader = self.get_reader(erratum["reader_id"])
+        if erratum.get("publication_no"):
+            raise ApiError(409, "erratum_published", "勘误已出版，不能再签认")
+        library = str(body.get("library") or actor.get("library") or "").strip()
+        if not library:
+            raise ApiError(400, "library_required",
+                           "签认必须指明所属馆 library")
+        if library not in erratum["required_libraries"]:
+            raise ApiError(403, "library_not_required",
+                           "该馆不在本勘误受影响的页面来源馆之列",
+                           details={"required": erratum["required_libraries"]})
+        if any(s["library"] == library for s in erratum["signatures"]):
+            raise ApiError(409, "already_signed", f"馆 {library} 已签认本勘误")
+        problems, _relocate = self._erratum_applicability(erratum, reader)
+        if problems:
+            raise ApiError(409, "erratum_no_longer_applicable",
+                           "勘误依赖的行已被现行版改动，签认无效",
+                           details={"invalid_ranges": self._invalid_ranges(problems)})
+        sig = {"library": library, "actor": actor["id"],
+               "signed_at": now_iso(),
+               "base_version": erratum["base_version"],
+               "base_doc_id": erratum["base_doc_id"],
+               "reviewed_pages": erratum["affected_pages"],
+               "signed_against_reader_version": reader["versions"][-1]["version_no"]}
+        erratum["signatures"].append(sig)
+        erratum["updated_at"] = now_iso()
+        reader["updated_at"] = now_iso()
+        self._append_event("erratum_signed", "erratum", eid, actor,
+                           {"erratum_id": eid, "library": library,
+                            "base_version": erratum["base_version"],
+                            "base_doc_id": erratum["base_doc_id"]},
+                           {"erratum": erratum})
+        out = self.erratum_view(eid)
+        return out
+
+    def _batch_interference(self, batch: list[dict]) -> list[dict]:
+        """同批中一份修改不得破坏另一份的修改位置或校证范围。"""
+        problems = []
+        for e in batch:
+            # 以 e 的底稿为基，按同批其他勘误的提交先后叠加，再检查 e 是否仍适用
+            model = build_page_model(
+                self._reader_version(self.get_reader(e["reader_id"]),
+                                     e["base_version"]))
+            for other in sorted(batch, key=lambda x: x["seq"]):
+                if other["id"] == e["id"]:
+                    continue
+                if check_live_targets(other["deps"], model):
+                    continue  # 该份在本路径上已失效，由它自己的检查报告
+                try:
+                    model = apply_operations(model, other["resolved_operations"],
+                                             id_prefix=f"{other['seq']}.")
+                except ApiError:
+                    problems.append({"erratum_id": e["id"],
+                                     "conflicts_with": other["id"],
+                                     "reason": "interference"})
+                    break
+            else:
+                p = check_live_targets(e["deps"], model)
+                if p:
+                    problems.append({"erratum_id": e["id"],
+                                     "conflicts_with": [o["id"] for o in batch
+                                                        if o["id"] != e["id"]],
+                                     "reason": "target_broken_by_batch",
+                                     "invalid_ranges": self._invalid_ranges(p)})
+        return problems
+
+    def publish_errata(self, body: dict, actor: dict) -> dict:
+        """
+        按发布单号选定一批已签齐、尚未出版的勘误，全部纳入同一个新版本。
+        只要有一份失效，或一份会破坏同批另一份的位置/校证，整批拒绝。
+        同一单号重送同一组勘误返回原版号；换一组则拒绝。
+        """
+        rid = body.get("reader_id")
+        if not rid:
+            raise ApiError(400, "reader_id_required", "需提供 reader_id")
+        reader = self.get_reader(rid)
+        pub_no = body.get("publication_no") or body.get("release_no")
+        if not pub_no or not str(pub_no).strip():
+            raise ApiError(400, "publication_no_required", "需提供发布单号")
+        pub_no = str(pub_no).strip()
+        ids = body.get("erratum_ids")
+        if not isinstance(ids, list) or not ids:
+            raise ApiError(400, "erratum_ids_required",
+                           "需提供 erratum_ids")
+        ids = [str(x) for x in ids]
+        if len(set(ids)) != len(ids):
+            raise ApiError(400, "duplicate_erratum_id", "同一勘误被重复列入")
+
+        group_hash = sha256({"reader": rid, "erratum_ids": sorted(set(ids))})
+        prev = reader["publications"].get(pub_no)
+        if prev:
+            if prev["group_hash"] == group_hash:
+                # 幂等：同一单号同一组勘误 -> 原版号
+                return {"publication_no": pub_no,
+                        "version_no": prev["version_no"],
+                        "errata": prev["erratum_ids"],
+                        "idempotent_replay": True,
+                        "reader": self.reader_view(rid)}
+            raise ApiError(409, "publication_no_reused",
+                           "该发布单号已用于另一组勘误",
+                           details={"publication_no": pub_no,
+                                    "published_errata": prev["erratum_ids"]})
+
+        batch = []
+        for eid in ids:
+            err = self.get_erratum(eid)
+            if err["reader_id"] != rid:
+                raise ApiError(409, "erratum_other_reader",
+                               f"勘误 {eid} 不属于该读本")
+            batch.append(err)
+
+        problems = []
+        for err in batch:
+            if err.get("publication_no"):
+                if err["publication_no"] != pub_no:
+                    problems.append({"erratum_id": err["id"],
+                                     "reason": "already_published",
+                                     "publication_no": err["publication_no"]})
+                continue  # 已随本单号出版、且仍在本组中的勘误不重复落版
+            app, _relocate = self._erratum_applicability(err, reader)
+            if app:
+                problems.append({"erratum_id": err["id"],
+                                 "reason": "no_longer_applicable",
+                                 "invalid_ranges": self._invalid_ranges(app)})
+            missing = sorted(set(err["required_libraries"]) -
+                             {s["library"] for s in err["signatures"]})
+            if missing:
+                problems.append({"erratum_id": err["id"],
+                                 "reason": "not_fully_signed",
+                                 "missing_libraries": missing})
+        # 只有真正要纳入本版的勘误才参与相互影响检查
+        pending = [e for e in batch if not e.get("publication_no")]
+        if len(pending) > 1:
+            problems.extend(self._batch_interference(pending))
+        if problems:
+            raise ApiError(409, "publication_rejected",
+                           "整批不能出版：存在失效、未签齐或相互破坏的勘误",
+                           details={"problems": problems})
+
+        # 逐份按提交先后落到现行版页面上
+        live = self._reader_live_version(reader)
+        model = build_page_model(live)
+        applied = []
+        for err in sorted(pending, key=lambda e: e["seq"]):
+            try:
+                model = apply_operations(model, err["resolved_operations"],
+                                         id_prefix=f"{err['seq']}.")
+            except ApiError as exc:
+                problems.append({"erratum_id": err["id"],
+                                 "reason": "apply_failed",
+                                 "detail": exc.message})
+                continue
+            applied.append(err)
+        if problems:
+            raise ApiError(409, "publication_rejected",
+                           "整批不能出版：存在失效、未签齐或相互破坏的勘误",
+                           details={"problems": problems})
+        new_version_no = len(reader["versions"]) + 1
+        pages = []
+        for pg in live["pages"]:
+            pages.append(dict(copy.deepcopy(pg),
+                              lines=model[pg["page_id"]]["lines"]))
+        published_ids = sorted({e["id"] for e in batch} |
+                               {x for x in live["errata"]})
+        # 按勘误提交次序记录，读者可回查到本版纳入的每一份勘误
+        all_errata = [e["id"] for e in self._errata_of_reader(reader)
+                      if e["id"] in published_ids]
+        version = {"version_no": new_version_no,
+                   "doc_id": new_id("doc"),
+                   "pages": pages,
+                   "errata": all_errata,
+                   "base_version_node": live["version_no"],
+                   "publication_no": pub_no,
+                   "created_at": now_iso(), "created_by": actor["id"]}
+        reader["versions"].append(version)
+        for err in pending:
+            err["publication_no"] = pub_no
+            err["published_version"] = new_version_no
+            err["published_doc_id"] = version["doc_id"]
+            err["updated_at"] = now_iso()
+        reader["publications"][pub_no] = {
+            "publication_no": pub_no, "version_no": new_version_no,
+            "doc_id": version["doc_id"],
+            "erratum_ids": sorted({e["id"] for e in batch}),
+            "group_hash": group_hash,
+            "published_at": now_iso(), "published_by": actor["id"]}
+        reader["updated_at"] = now_iso()
+        self._append_event("errata_published", "reader", rid, actor,
+                           {"reader_id": rid, "publication_no": pub_no,
+                            "version_no": new_version_no,
+                            "version_node": live["version_no"],
+                            "errata": sorted({e["id"] for e in batch})},
+                           {"reader": reader,
+                            "erratum": [copy.deepcopy(e) for e in batch]})
+        return {"publication_no": pub_no,
+                "version_no": new_version_no,
+                "version_node": live["version_no"],
+                "errata": sorted({e["id"] for e in batch}),
+                "doc_id": version["doc_id"],
+                "idempotent_replay": False,
+                "reader": self.reader_view(rid)}
+
     # ---- 读模型 ---------------------------------------------------------
+
+    def reader_view(self, rid: str) -> dict:
+        reader = self.get_reader(rid)
+        out = copy.deepcopy(reader)
+        out["errata_items"] = [self.erratum_view(e["id"])
+                               for e in self._errata_of_reader(reader)]
+        out["current_version"] = reader["versions"][-1]["version_no"]
+        return out
+
+    def reader_version_view(self, rid: str, version_no: int) -> dict:
+        """读者一次读到：同版的正文、页依据（来源馆/装订依据）与所纳入勘误。"""
+        reader = self.get_reader(rid)
+        ver = self._reader_version(reader, version_no)
+        errata = []
+        for eid in ver.get("errata", []):
+            err = self.errata.get(eid)
+            if err:
+                errata.append({"id": eid, "seq": err["seq"],
+                               "base_version": err["base_version"],
+                               "publication_no": err.get("publication_no"),
+                               "operations": copy.deepcopy(err["operations"]),
+                               "citations": copy.deepcopy(err["citations"]),
+                               "signatures": copy.deepcopy(err["signatures"])})
+        return {"reader_id": reader["id"], "manifest": reader["manifest"],
+                "version_no": ver["version_no"], "doc_id": ver["doc_id"],
+                "pages": copy.deepcopy(ver["pages"]),
+                "errata": errata,
+                "publication_no": ver.get("publication_no"),
+                "created_at": ver["created_at"]}
 
     def leaf_view(self, leaf_id: str) -> dict:
         leaf = self.get_leaf(leaf_id)
@@ -1133,6 +2236,16 @@ ROUTES = [
     ("POST", r"^/api/lists/(?P<id>[^/]+)/bind$", "register_binding"),
     ("POST", r"^/api/lists/(?P<id>[^/]+)/return$", "return_leaf"),
     ("POST", r"^/api/lists/(?P<id>[^/]+)/close$", "close_list"),
+    ("POST", r"^/api/readers$", "create_reader"),
+    ("GET", r"^/api/readers$", "list_readers"),
+    ("GET", r"^/api/readers/(?P<id>[^/]+)$", "get_reader"),
+    ("GET", r"^/api/readers/(?P<id>[^/]+)/versions/(?P<no>[^/]+)$",
+     "get_reader_version"),
+    ("POST", r"^/api/errata$", "submit_erratum"),
+    ("GET", r"^/api/errata$", "list_errata"),
+    ("GET", r"^/api/errata/(?P<id>[^/]+)$", "get_erratum"),
+    ("POST", r"^/api/errata/(?P<id>[^/]+)/sign$", "sign_erratum"),
+    ("POST", r"^/api/errata/publish$", "publish_errata"),
     ("GET", r"^/api/events$", "list_events"),
     ("GET", r"^/api/verify$", "verify"),
     ("GET", r"^/api/health$", "health"),
@@ -1206,6 +2319,8 @@ class Handler(BaseHTTPRequestHandler):
                 "leaves": len(self.store.leaves),
                 "proposals": len(self.store.proposals),
                 "lists": len(self.store.lists),
+                "readers": len(self.store.readers),
+                "errata": len(self.store.errata),
                 "events": len(self.store.events)}
 
     def register_leaf(self, p, body, qs):
@@ -1280,6 +2395,48 @@ class Handler(BaseHTTPRequestHandler):
 
     def close_list(self, p, body, qs):
         return self.store.close_list(p["id"], body, req_actor(body, qs))
+
+    def create_reader(self, p, body, qs):
+        return self.store.reader_view(
+            self.store.create_reader(body, req_actor(body, qs))["id"])
+
+    def list_readers(self, p, body, qs):
+        return {"items": [self.store.reader_view(k)
+                          for k in sorted(self.store.readers)],
+                "count": len(self.store.readers)}
+
+    def get_reader(self, p, body, qs):
+        return self.store.reader_view(p["id"])
+
+    def get_reader_version(self, p, body, qs):
+        try:
+            no = int(p["no"])
+        except ValueError:
+            raise ApiError(400, "bad_version", "版本号必须是整数")
+        return self.store.reader_version_view(p["id"], no)
+
+    def submit_erratum(self, p, body, qs):
+        return self.store.submit_erratum(body, req_actor(body, qs))
+
+    def list_errata(self, p, body, qs):
+        items = []
+        for eid in sorted(self.store.errata):
+            err = self.store.errata[eid]
+            if "reader" in qs and err["reader_id"] not in qs["reader"]:
+                continue
+            if "state" in qs and self.store.erratum_view(eid)["state"] not in qs["state"]:
+                continue
+            items.append(self.store.erratum_view(eid))
+        return {"items": items, "count": len(items)}
+
+    def get_erratum(self, p, body, qs):
+        return self.store.erratum_view(p["id"])
+
+    def sign_erratum(self, p, body, qs):
+        return self.store.sign_erratum(p["id"], body, req_actor(body, qs))
+
+    def publish_errata(self, p, body, qs):
+        return self.store.publish_errata(body, req_actor(body, qs))
 
     def list_events(self, p, body, qs):
         events = self.store.events

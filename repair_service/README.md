@@ -25,7 +25,7 @@ curl -s http://127.0.0.1:8000/api/verify
 
 ## 领域规则与实现对应
 
-| 题目规则 | 实现 |
+| 规则 | 实现 |
 |---|---|
 | 叶片有正反面、各侧抄本区段与行号范围，照片可更新且留痕 | `leaf.sides.recto/verso`、`leaf.photos[]` 只追加，纠正历史在 `revision_history` |
 | 提案指定排列、朝向、页位；缺叶位断开连续性 | `proposal.entries(position/orientation/page_position)`、`proposal.gaps`；连续性分析把落在两个条目页位之间的缺叶位视为段间断点 |
@@ -75,17 +75,109 @@ curl -s http://127.0.0.1:8000/api/verify
 - `POST /api/lists/{id}/return` 明确退回已交未装叶并解锁
 - `POST /api/lists/{id}/close` 关闭；冲突清单只保留已装事实
 
+### 数字读本
+- `POST /api/readers` 建读本：清单号 + 选中的已装条目 + 每面逐行转录
+  ```json
+  {"actor":"editor","library":"library_A",
+   "list_id":"list_xxx", "manifest":"MAN-1", "title":"X区段数字读本",
+   "entry_ids":["entry_a","entry_b"],
+   "pages":[
+     {"entry_id":"entry_a","sides":{"recto":["X 1 起首行","X 2 次行"],
+                                    "verso":["X 3 背首行","X 4 背次行"]}},
+     {"entry_id":"entry_b","sides":{"recto":["X 5 起首行", ""],
+                                    "verso":["X 7 背首行","X 8 背次行"]}}]}
+  ```
+  - `entry_ids` 省略时取该清单全部已装条目；顺序以装订记录为准。
+  - `pages` 与选中条目一一对应（按条目顺序）。每项给 `sides`，或给一个
+    顺序 `lines` 列表，由服务按装订记录的换面/行数切分；允许空白行、空白面。
+  - 页序/翻面次序/行号范围取该条目实际装订记录与绑定时的批准版本叶修订；
+    每页冻结 `origin_library` 与 `basis`（清单、批准版本号、装订 part、
+    条目、叶修订、批准时锁定的照片快照）。之后实物更正、照片更新、清单
+    关闭都不追改已开读本。
+- `GET /api/readers` / `GET /api/readers/{id}`（含全部版本、勘误清单与当前版）
+- `GET /api/readers/{id}/versions/{no}` 逐页查阅某一版：
+  `pages[]`（`ordinal`、`page_label`、`entry_id`、`side`、`origin_library`、
+  `basis`、`lines[{key,text}]`）与同版 `errata[]`（含操作、引文、签认）。
+
+### 联合勘误
+- `POST /api/errata` 提交勘误（底稿为某个已出版版）
+  ```json
+  {"actor":"editor","library":"library_A",
+   "reader_id":"reader_xxx", "base_version":3,
+   "operations":[
+     {"op":"replace","target":{"page":"page_xxx","line_start":1,"line_end":1},
+      "lines":["X 3 背首行（勘正）"]},
+     {"op":"delete","target":{"page":"page_yyy","line_start":2,"line_end":2}},
+     {"op":"insert","page":"page_yyy","before_line":2,"lines":["新行"]}],
+   "citations":[{"page":"page_zzz","line_start":1,"line_end":2,"note":"校证"}]}
+  ```
+  - 位置一律用「底稿页 `page` + 页内行号（1 起）」；插入用行间位置
+    `before_line`（该行之前）或 `after_line`（该行之后），页首/页尾即边界，
+    空白页用 `before_line=1`。
+  - 同一勘误内替换/删除范围重叠，或两次争用同一插入点，返回 409
+    `erratum_conflict`。
+  - 提交即固化：操作被解析成稳定行键 + 插入点签名，附 `content_hash`、
+    受影响页及来源馆 `required_libraries`。
+- `GET /api/errata?reader=reader_xxx&state=pending` / `GET /api/errata/{id}`
+  含 `applicable_now`、`invalid_ranges`（失效的页与行范围/插入点）、
+  `relocation_hints`（按现行版行号给出的重提提示）、`missing_signatures`。
+- `POST /api/errata/{id}/sign` 签认：`{"actor":"curator_a","library":"library_A"}`
+  - 仅受影响页的来源馆可签；签认前检查现行适用性。
+  - 签认记录操作人、所属馆、底稿 `base_version`/`base_doc_id` 与审阅页。
+  - 其他改动只造成行号平移时，原签认继续可用；原行被改写/删除后补回相同
+    文字、引文中段被插入、插入点被占用，则勘误失效，签认原样保留供回查。
+- `POST /api/errata/publish` 按发布单号整批出版
+  ```json
+  {"actor":"editor","reader_id":"reader_xxx",
+   "publication_no":"PUB-1","erratum_ids":["err_a","err_b"]}
+  ```
+  - 只收已签齐、尚未出版且当前仍适用的勘误；只要一份失效、未签齐，或
+    一份会破坏同批另一份的修改位置/校证，整批 409 `publication_rejected`，
+    不产生新版本。
+  - 一起出版的勘误全部落入同一个新版本；返回 `version_no`（读本版本）
+    与 `version_node`（出版前读本版本）。
+  - 同单号同组重送返回原 `version_no`（`idempotent_replay: true`）；
+    同单号换一组返回 409 `publication_no_reused`。
+
 ### 历史
-- `GET /api/events?type=leaf_corrected&target=leaf_xxx&slim=1`
+- `GET /api/events?type=errata_published&slim=1`
 - `GET /api/verify`
+
+## 数字读本与联合勘误：规则与实现对应
+
+| 规则 | 实现 |
+|---|---|
+| 建读本用清单号、选中已装条目、每面逐行转录，可有空白面 | `POST /api/readers`；`create_reader` 校验条目确为该清单已装条目，空白行/空白面保留为空行 |
+| 页序、翻面次序、照片依据取自实际装订记录与对应批准版本 | 条目装订时固化 `entry.pages`（side/区段/行号范围）；`_entry_page_basis` 取 `evidence_version_no` 对应批准版本的叶修订与 `photos_locked` |
+| 读本页面保留来源馆与装订依据 | 每页 `origin_library` + `basis`（清单/批准版本/part/叶修订/照片快照） |
+| 后来的实物更正、照片更新、清单关闭不追改已开读本 | 页面与依据在建读本时深拷贝进版本；读本只追加新版本 |
+| 勘误以已出版版为底稿，可含一页或多页的替换/删除/插入与校证引文 | `submit_erratum` 的 `base_version` + `operations` + `citations` |
+| 位置以底稿页与页内行号表达，插入用行间位置 | `target.page/line_start/line_end`；`before_line`/`after_line`；页首/页尾为界限 |
+| 同勘误内重叠替换/争用同一插入点应拒绝 | `check_operations_conflict`（409 `erratum_conflict`） |
+| 提交后勘误内容固定 | 提交即写入 `resolved_operations`、`deps`、`content_hash`，之后只读 |
+| 由被修改/引用页的来源馆各自签认，可查操作人与当时底稿 | `required_libraries` 由受影响页来源馆求并；签认记录 actor/library/base_version/base_doc_id |
+| 目标范围与引文原行须仍为原行且连续 | 稳定行键 `line.key`；`check_live_targets` 按行键核对存在性与相邻性 |
+| 插入处两侧原来的行须仍相邻；页首/页尾作为界限 | 插入点签名 `between|left|right`、`head|right`、`tail|left`；任一相邻性破坏即失效 |
+| 其他改动仅造成行号变化时仍可使用原签认 | 定位全部按行键而非行号，平移不改键 |
+| 原行改写/删除后补回相同文字、引文中段插入、插入点被占用则失效 | 替换/删除生成新键，旧键消失；即使文字相同也不复用旧键 |
+| 失效应指出范围并保留原签认供回查 | `applicable_now=false` + `invalid_ranges` + `relocation_hints`，`signatures` 不动 |
+| 签认与出版都检查当前适用性 | `sign_erratum` 与 `publish_errata` 都调用 `_erratum_applicability` |
+| 一批中一份失效或破坏另一份则整批不出版 | `publish_errata` 汇总 problems（含 `_batch_interference`），有任一问题 409 |
+| 可一起出版的必须全部纳入同一新版本 | 逐份按提交先后落到现行版，生成单个 `reader.versions[]` 新版本 |
+| 并发出版/签认有可解释先后顺序；阅读同版 | 全部写操作在 `Store.lock` 内串行；读某版返回该版正文/依据/勘误 |
+| 重启后仍可查任一版本及其勘误签认 | 读本、勘误写入哈希链事件快照并重放 |
+| 同单号同组重送返回原版号；换组拒绝 | `reader.publications[pub_no]` 记 `group_hash`/`version_no` |
 
 ## 测试
 
 ```bash
-python3 smoke_test.py
+python3 smoke_test.py      # 原有合订修复：15 组场景、52 项断言
+python3 errata_test.py     # 数字读本 + 联合勘误出版：13 组场景、53 项断言
 ```
 
-启动真实 HTTP 服务跑 15 组场景、52 项断言，覆盖：两馆登记、照片留痕、
-缺叶位切段、批准锁叶与证据快照、另案锁定/失效拦截、部分交接版本门控、
-退回解锁、纠正重判、倒向可修正确认流程、已装不可逆、已装间冲突关闭、
-装订边界校验、哈希链篡改发现与重启重放、两馆并发竞争（同一叶恰好一单批准成功）。
+`errata_test.py` 覆盖：建读本时的页序/翻面/来源馆/装订与照片依据冻结、
+空白面成页、建本后更正与关闭不追改、勘误内重叠与争用插入点拒绝、
+两馆分签与重复签拒绝、整批出版与版本同版读取、同单号幂等与换组拒绝、
+行号平移仍沿用原签认、改写后补回相同文字仍失效、引文中段插入致失效、
+同批相互破坏整批拒绝、未签齐拒发、跨多页替换/删除/插入同版生效、
+并发签认与并发同单号出版、重启后版本/勘误/签认可查与哈希链校验。
