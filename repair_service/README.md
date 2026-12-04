@@ -4,12 +4,13 @@
 登记、纠正、交接实物叶片并开立/批准送修清单，所有写操作在全局锁内串行化，
 读取到的实物去向与可装判定始终一致。
 
-服务由两端组成：
+服务由三端组成：
 
 | 进程 | 文件 | 职责 |
 |---|---|---|
-| 馆务端 | `server.py` | 现有全部领域（叶片/提案/清单/读本/勘误）+ **复制许可、订单、送印登记、撤回** |
+| 馆务端 | `server.py` | 现有全部领域（叶片/提案/清单/读本/勘误）+ 复制许可、订单、送印登记、撤回 + **数字展陈：展稿发布、分时展示授权、撤展位、同步供给** |
 | 印务端 | `print_service.py` | 独立持久化的模拟印务：排队、整批开印、整批停印；不连接真实打印机，可单独重启 |
+| 分馆展陈端 | `branch_service.py` | 每个分馆一个、独立持久化、可单独重启的本地 HTTP 服务：分别同步馆务状态与正文、离线按最近状态+当前时间判定、原子启用展稿、向分馆访客提供展位全文 |
 
 ## 启动
 
@@ -20,12 +21,20 @@ python3 print_service.py --port 8001 --data ./print_data
 # 2) 馆务端（用 --print-url 指向印务端；留空则印务不可达模式）
 python3 server.py --port 8000 --data ./data --print-url http://127.0.0.1:8001
 
+# 3) 分馆展陈端（--branch-id 绑定本分馆；--museum-url 指向馆务端）
+python3 branch_service.py --port 8002 --data ./branch_west_data \
+    --branch-id branch_west --museum-url http://127.0.0.1:8000
+
 # 健康检查
 curl -s http://127.0.0.1:8000/api/health
 curl -s http://127.0.0.1:8001/api/health
-# 历史哈希链校验（两端各自独立）
+curl -s http://127.0.0.1:8002/api/health
+# 分馆自带极简展厅控制台（浏览器打开）
+#   http://127.0.0.1:8002/
+# 历史哈希链校验（三端各自独立）
 curl -s http://127.0.0.1:8000/api/verify
 curl -s http://127.0.0.1:8001/api/verify
+curl -s http://127.0.0.1:8002/api/verify
 ```
 
 数据目录下：
@@ -269,13 +278,196 @@ curl -s http://127.0.0.1:8001/api/verify
 | 同一时点查询订单余量/占额/已印必须对得上 | `GET /api/copy-accounting` 全部由批次推导并给出 `consistent` |
 | 两端分别重启或重送不改变已确认历史 | 两端各自哈希链重放；`printed/cancelled` 为终态 |
 
+## 数字展陈与离线分馆服务（断网继续展示古籍读本）
+
+在既有馆务服务上新增「展稿发布 + 分时展示授权 + 同步供给」域，并新增独立的
+**分馆展陈端 `branch_service.py`**：每个分馆一个进程、一个数据目录，可随时
+独立重启；馆务断连后，分馆按最近一次成功同步的馆务状态与当前 UTC 时间继续
+判定和展示。全程仅用标准库，沿用现有本地 JSON HTTP + `actor`/`library`
+的可信馆内调用方式（默认绑 `127.0.0.1`，与印务端一致，无第三方依赖）。
+
+### 核心概念与不变量
+
+- **展稿 exhibit**：馆务为「某分馆 `branch_id` + 某展位 `booth_id`」发布，
+  含标题与一组**按展示顺序**排列的引用 `items[]`，每项是
+  `{reader_id, version_no, page_id}`。发布时逐页冻结版次引用与正文指纹
+  `page_hash`；引用的是当时的出版版页面（版本正文已随读本/勘误冻结），
+  **后来出版的勘误新版本不改变已发布展稿的底本**。
+- **展示授权 display_grant**：由页面的**来源馆**（页面 `origin_library`）
+  登记，五重限定 `branch_id / reader_id / version_no / page_id` 与一段
+  UTC 时间窗 `[valid_from, valid_to)`（**含起点、不含终点**）；可提前撤回；
+  同一页可有多条授权相互覆盖，展示时取并集，每页至少一条当前有效授权才可展。
+- **撤下展位**：`POST .../takedown` 推进该展位的单调撤下序号
+  `takedown_seq`（与展稿 `seq` 同一条展陈域事件计数）。撤下同时结束该展位
+  **此前所有展稿**的展示资格；之后重新发布的展稿只有 `seq > takedown_seq`
+  才具备启用资格。
+- **两条独立同步通道**：
+  - 状态通道 `GET /api/exhibit-sync/state?branch=…`：展稿元数据、授权
+    （含撤回标记与时间窗）、展位撤下屏障的完整快照，带全局单调 `state_seq`；
+  - 正文通道 `GET /api/exhibit-sync/content/<exhibit_id>/<page_id>`：
+    单页完整页文与版次，可分次下载、可失败重试、可重送，按
+    `(展稿, 页)` 严格键隔离并校验指纹。
+- **分馆启用状态机（每个展位独立）**：
+  - 只有分馆已同步的**最新发布稿**可以新启用；旧稿即使正文齐全也不能越级启用；
+  - 最新稿必须**正文齐全（指纹一致）且每页当前有有效授权、且未被撤下屏障
+    拦住**，才作为**一个整体**原子取代本地已启用稿；半成品绝不展示、不拼版；
+  - 等待期间，已启用稿若仍有资格（展位未撤、每页授权当前有效）就继续展示，
+    否则隐藏；授权恢复（续发授权同步到位）且展位未撤时，已启用原稿自动恢复；
+  - 新稿一旦启用，旧稿立即永久退役；新稿之后失去授权只隐藏本展位，
+    **绝不回退**被它替换的旧稿；
+  - 访客读取与离线判定只用本地最近确认状态 + 当前时钟，不发起任何馆务调用。
+- **乱序/并行/迟到与重启**：状态快照按 `state_seq` 防覆盖（旧快照拒绝）；
+  馆务状态同步成功后，撤回/续发/撤展位立即进入本地判定，与正文传输是否
+  中断无关；分馆全部本地变更写 append-only 哈希链 `events.log` +
+  `state.json` 快照，重启重放后继续遵守已收到的变更与已启用展稿；迟到的
+  旧状态/旧正文不能恢复已撤展项，也不能拼出混版正文。
+
+### 馆务端新增端点（`server.py`）
+
+写操作仍需 `actor`；授权与撤回还需 `library`（或由 `actor.library` 提供）。
+
+| 端点 | 作用 |
+|---|---|
+| `POST /api/branches` | 登记/更新分馆 `{branch_id, name}`（发布展稿时也会自动建档） |
+| `GET /api/branches` / `GET /api/branches/{branch}` | 分馆与各展位视图（含 `latest_exhibit_id`、`post_takedown_exhibit_ids`） |
+| `POST /api/branches/{branch}/booths/{booth}/takedown` | 撤下展位：`{actor, reason}`，返回 `takedown_seq` 与 `ended_exhibit_ids` |
+| `POST /api/exhibits` | 发布展稿：`{exhibit_id?, branch_id, branch_name?, booth_id, booth_name?, title, items:[{reader_id, version_no, page_id}]}`；校验页属于该出版版；返回含逐页授权汇总 `authorization` |
+| `GET /api/exhibits` / `GET /api/exhibits/{id}` | 展稿列表（可 `?branch=&booth=`）/详情（含每页授权覆盖） |
+| `POST /api/display-grants` | 来源馆登记分时授权：`{grant_id?, library, branch_id, reader_id, version_no, page_id, valid_from, valid_to, reason?}`；非本馆来源页 `409 page_other_library`，窗口非法 `400 bad_time_window` |
+| `GET /api/display-grants` / `GET /api/display-grants/{id}` | 授权查询（可 `?branch=&library=&reader=&withdrawn=`），视图含 `currently_valid` |
+| `POST /api/display-grants/{id}/withdraw` | 来源馆提前撤回（他馆 `403 not_grant_owner`；重复撤回幂等） |
+| `GET /api/exhibit-sync/state?branch=branch_west` | **状态同步通道**：`{state_seq, branches[], exhibits[], grants[]}` 完整快照 |
+| `GET /api/exhibit-sync/content/{exhibit_id}/{page_id}` | **正文下载通道**：单页 `lines[]` + 版次 + `page_hash` |
+
+馆务侧 curl 示例（`reader_xxx`/`page_a` 来自上文「数字读本」流程）：
+
+```bash
+# 发布某分馆某展位的新展稿（items 顺序即展示顺序；版次引用冻结）
+curl -s -X POST http://127.0.0.1:8000/api/exhibits \
+  -H 'Content-Type: application/json' \
+  -d '{"actor":"museum_curator","exhibit_id":"E-W1-001",
+       "branch_id":"branch_west","branch_name":"西分馆",
+       "booth_id":"B1","booth_name":"一号展位",
+       "title":"宋元读本展厅首展",
+       "items":[{"reader_id":"reader_xxx","version_no":1,"page_id":"page_a"},
+                {"reader_id":"reader_xxx","version_no":1,"page_id":"page_b"}]}'
+
+# 来源馆 A 给本馆 page_a 登记一段 UTC 授权（含起点、不含终点）
+curl -s -X POST http://127.0.0.1:8000/api/display-grants \
+  -H 'Content-Type: application/json' \
+  -d '{"actor":"curator_a","library":"library_A","grant_id":"G-A-pa-1",
+       "branch_id":"branch_west","reader_id":"reader_xxx","version_no":1,
+       "page_id":"page_a","valid_from":"2026-12-04T00:00:00+00:00",
+       "valid_to":"2026-12-31T00:00:00+00:00"}'
+
+# 提前撤回 / 撤下展位（下次分馆状态同步即生效，不必重传正文）
+curl -s -X POST http://127.0.0.1:8000/api/display-grants/G-A-pa-1/withdraw \
+  -H 'Content-Type: application/json' -d '{"actor":"curator_a","library":"library_A"}'
+curl -s -X POST http://127.0.0.1:8000/api/branches/branch_west/booths/B1/takedown \
+  -H 'Content-Type: application/json' -d '{"actor":"museum_curator","reason":"展厅装修"}'
+
+# 两条同步通道（也可由分馆服务代为调用）
+curl -s 'http://127.0.0.1:8000/api/exhibit-sync/state?branch=branch_west'
+curl -s  http://127.0.0.1:8000/api/exhibit-sync/content/E-W1-001/page_a
+```
+
+### 分馆端端点（`branch_service.py`）
+
+| 端点 | 作用 |
+|---|---|
+| `GET /` | 极简中文展厅控制台（浏览器打开，列出各展位并可逐位读取全文） |
+| `GET /api/health` | 分馆进程健康、绑定分馆、本地 `state_seq` 与计数 |
+| `GET /api/booths` | 全部分展位状态摘要（轻量，不含正文） |
+| `GET /api/booths/{booth}` | **访客读取一个展位**：可展示时返回 `displayable:true` 与 `exhibit.pages[]`（全部页文 `lines` + 每页读本标题/版次/文档号/出版单号/来源馆）；不可展示返回 `displayable:false` + `reason` |
+| `GET /api/booths/{booth}/status` | 单展位状态/候选稿进度/逐页授权，不含正文 |
+| `POST /api/sync/state` | 从馆务状态通道拉取快照并按 `state_seq` 应用；返回各展位判定与本次激活记录；馆务不可达 `502 museum_unreachable` 且本地状态不变 |
+| `POST /api/sync/page` | 下载单页正文 `{exhibit_id, page_id}`，校验指纹入库并尝试整体启用；重送返回 `replayed:true` |
+| `POST /api/sync/content` | 下载缺失正文：`{}` 默认覆盖各展位最新稿+已启用稿的缺页；可带 `{"exhibit_id":…}` 或 `{"booth_id":…}`；逐页上报成功/失败，失败不影响其他页 |
+| `POST /api/sync/run` | 便捷组合：先状态后正文（两通道在内部仍独立） |
+| `GET /api/local/state` | 运维视图：`state_seq`、展稿/授权/展位/正文计数、各展位状态与激活历史、本地正文键与指纹 |
+| `GET /api/verify` / `GET /api/events` | 分馆哈希链校验与本地事件 |
+
+不可展示原因码：`booth_taken_down`（展位已撤且本稿发布于撤下之前）、
+`authorization_withdrawn` / `authorization_expired` /
+`authorization_not_yet_valid` / `authorization_missing`（逐页授权判定）、
+`waiting_content`（最新稿正文未齐）、`content_incomplete`（已启用稿正文
+缺失/指纹异常，正常不会发生）、`no_enabled_exhibit`。
+
+分馆操作示例：
+
+```bash
+# 1) 同步馆务发布与授权状态（撤回/续发/撤展位此刻进入本地判定）
+curl -s -X POST http://127.0.0.1:8002/api/sync/state \
+  -H 'Content-Type: application/json' -d '{}'
+
+# 2) 分次下载正文（可重复；网络失败后重调即可，已齐页不重复下载）
+curl -s -X POST http://127.0.0.1:8002/api/sync/content \
+  -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST http://127.0.0.1:8002/api/sync/page \
+  -H 'Content-Type: application/json' \
+  -d '{"exhibit_id":"E-W1-001","page_id":"page_a"}'
+
+# 3) 访客一次读取一个展位（断网也可用；到期/撤回/撤展则得到不可展示原因）
+curl -s http://127.0.0.1:8002/api/booths/B1 | python3 -m json.tool
+
+# 4) 运维观察与重启后核对
+curl -s http://127.0.0.1:8002/api/local/state | python3 -m json.tool
+curl -s http://127.0.0.1:8002/api/verify
+# 重启（Ctrl-C 后同命令再启动，数据目录不变）：
+#   python3 branch_service.py --port 8002 --data ./branch_west_data \
+#       --branch-id branch_west --museum-url http://127.0.0.1:8000
+```
+
+分馆数据目录下：`events.log` 为本地哈希链（`branch_state_synced` /
+`branch_page_stored` / `branch_exhibit_activated` 三类事件），`state.json`
+为快照；启动始终以日志重放为准。分馆进程本身不持有任何后台轮询：同步由
+上述端点（或定时任务/cron 调 `POST /api/sync/state` 与
+`POST /api/sync/content`）触发；访客读取纯本地判定，因此馆务长时间停机
+不影响已启用且授权仍在时间窗内的展位继续展示。
+
+### 数字展陈：规则与实现对应
+
+| 规则 | 实现 |
+|---|---|
+| 馆务发布某分馆某展位新展稿，指定标题与按序排列的读本/出版版/页 | `Store.publish_exhibit`；`items[].ordinal` 即展示顺序；逐页 `_version_pages` 校验版次与页 |
+| 访客一次读一个展位，拿到同一展稿全部页文与版次，或得知不可展示 | 分馆 `GET /api/booths/{id}`：可展示返回同一 `active` 展稿全部页与每页版次；否则 `displayable:false` + 原因码 |
+| 后来出版的勘误不改变已发布展稿底本 | 展稿固化 `(reader_id, version_no, page_id)` 与 `page_hash`；读本新版本只追加，旧版页面不变；自测断言 v1 原文不被 v2 勘正追改 |
+| 来源馆只能给自己提供的页授权 | `create_display_grant` 比对页 `origin_library` 与授权馆，不符 `409 page_other_library`；撤回同样校验属主 |
+| 授权限定分馆/读本/版次/页/UTC 时间窗（含起不含止），可提前撤回，多授权覆盖同页 | grant 五字段 + `parse_utc`/`grant_is_valid`（`start <= now < end`）；撤回置位并出事件；`exhibit_grant_status` 逐页取有效授权并集 |
+| 展稿每页展示时都须有有效授权 | 启用闸门 `_exhibit_readiness_locked` 与读取判定 `booth_status_locked` 都逐页核对；任一页失权整位隐藏，不提供残缺展稿 |
+| 离线按最近确认状态与当前时间判定，到期停止 | 访客路径不访问馆务；`BranchStore.clock` 取 UTC；时间窗在本地重算，短窗实测到期隐藏，边界用例验证 `now==end` 无效、`now==start` 有效 |
+| 状态同步成功后立即反映撤回/续发/撤展位，正文中断也一样 | 状态通道是独立小快照；`apply_bundle` 全量替换元数据并保留本地启用指针；撤回/撤下后 `GET booths` 即刻变化（自测用故障代理只断正文通道验证） |
+| 撤下展位结束此前所有展稿资格；撤后只能启用撤后发布稿 | 单调 `takedown_seq` 屏障：启用与展示都要求 `exhibit.seq > takedown_seq`；撤下事件返回 `ended_exhibit_ids`；逻辑与 E2E 双覆盖 |
+| 可分次下载各页；失败/迟到/重送 | `POST /api/sync/page` 单页；故障代理制造 503/502；入库指纹校验；同键重送 `replayed:true` 幂等；失败页不入库、不阻塞其他页 |
+| 最新稿正文齐全且全页授权才整体取代已启用稿 | `_reevaluate_booth_locked`：最新稿 ready 才一次性切换 `active_exhibit_id` 并写激活事件；缺页/失权期间不动指针 |
+| 等待期旧稿有资格继续展示，否则隐藏；授权恢复原稿恢复 | 切换前 `active` 保留；读取侧动态判定；续发授权同步后无需重传正文即恢复（E2E 覆盖撤回恢复与到期续发恢复） |
+| 新版启用后失权不回退旧稿 | 切换即把旧稿移入 `activation_history` 退役；失权时指针仍是新稿；自测显式断言无回退 |
+| 只有已同步最新发布稿可新启用 | 候选恒为 `max(seq)`；旧稿即使先下载齐全也不激活（B3 场景与逻辑套件覆盖） |
+| 各展位独立，未受影响展位继续内容 | 状态机按 `booth_id` 独立字典；B1 撤回/撤下时 B2、B3 全程可展示 |
+| 分别同步状态与下载正文的途径 | 馆务两个只读通道 + 分馆 `/api/sync/state` 与 `/api/sync/content`、`/api/sync/page` |
+| 同步并行/乱序返回安全 | 快照 `state_seq` 单调；`apply_bundle` 拒绝 `seq < local`；6 并发同步与乱序包逻辑测试 |
+| 重启遵守已收变更与已启用稿；迟到数据不恢复撤展项/不拼混版 | 分馆哈希链+快照重放；正文键 `exhibit_id\x1fpage_id` 且哈希校验；引用外页 `404 page_not_in_exhibit`；分馆/馆务分别重启 E2E |
+| 沿用可信馆内调用方式 | 纯标准库、环回 HTTP、JSON、`actor`/`library` 约定，与 `print_service.py`/`PrintClient` 同风格；无新依赖 |
+
 ## 测试
 
 ```bash
 python3 smoke_test.py         # 原有合订修复：15 组场景、52 项断言
 python3 errata_test.py        # 数字读本 + 联合勘误出版：13 组场景、53 项断言
-python3 copy_orders_test.py   # 复制订单 + 送印/撤回/开印交错：11 组场景、57 项断言
+python3 copy_orders_test.py    # 复制订单 + 送印/撤回/开印交错：11 组场景、57 项断言
+python3 exhibit_test.py       # 数字展陈 + 离线分馆：9 组场景、124 项断言（真实进程+故障代理+纯逻辑）
 ```
+
+`exhibit_test.py` 起**馆务端与分馆端真实进程**，并在两者之间加入可切换
+的故障代理（可只断正文通道、统计正文请求），覆盖：两馆建读本与勘误新版
+不改展稿底本；展稿发布校验；来源馆授权限制、UTC 窗口边界、多授权重叠、
+撤回权限；状态/正文两通道分离与正文故障/分次/重送/指纹；首次同步后六页
+齐全才整体启用；短授权真实到期隐藏与续发恢复；撤回在正文中断时即时生效
+与恢复；撤下屏障终结旧稿、撤后新稿 E3 整体替换 E1、E3 失权不回退；
+B3「旧稿齐全也不能越级启用最新稿」与正文失败/迟到重送；6 个并行状态同步；
+分馆重启（12 个正文键/3 展位/激活指针保留）、馆务停机离线展示、失败同步
+不破坏状态、馆务重启哈希链；以及进程外状态机套件（乱序快照拒绝、时间
+边界、指纹不符/混版拒绝、事件重放恢复）。
 
 `copy_orders_test.py` 起**两端真实进程**，覆盖：许可登记与来源馆限制、
 先到先得保留与整笔候补、新许可到达后调整较早订单搭配、从保留余量送印与

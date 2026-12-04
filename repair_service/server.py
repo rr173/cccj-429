@@ -907,6 +907,11 @@ class Store:
         self.licenses: dict[str, dict] = {}
         self.orders: dict[str, dict] = {}
         self.batches: dict[str, dict] = {}   # 馆务端登记的送印批次
+        # 数字展陈：分馆 -> 展位；展稿（有序的读本/出版版/页引用）；
+        # 来源馆按「分馆+读本+版次+页+UTC 时间窗」登记的展示授权。
+        self.branches: dict[str, dict] = {}
+        self.exhibits: dict[str, dict] = {}
+        self.display_grants: dict[str, dict] = {}
         self.print_client: PrintClient = PrintClient("")
         self.events: list[dict] = []
         self._replay()
@@ -945,6 +950,8 @@ class Store:
                  "lists": self.lists, "readers": self.readers,
                  "errata": self.errata, "licenses": self.licenses,
                  "orders": self.orders, "batches": self.batches,
+                 "branches": self.branches, "exhibits": self.exhibits,
+                 "display_grants": self.display_grants,
                  "event_count": len(self.events)}
         tmp = self.snapshot_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -957,6 +964,7 @@ class Store:
             self.leaves, self.proposals, self.lists = {}, {}, {}
             self.readers, self.errata = {}, {}
             self.licenses, self.orders, self.batches = {}, {}, {}
+            self.branches, self.exhibits, self.display_grants = {}, {}, {}
             self.events = []
             with open(self.log_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -979,6 +987,9 @@ class Store:
             self.licenses = state.get("licenses", {})
             self.orders = state.get("orders", {})
             self.batches = state.get("batches", {})
+            self.branches = state.get("branches", {})
+            self.exhibits = state.get("exhibits", {})
+            self.display_grants = state.get("display_grants", {})
 
     def _apply_snapshot(self, snaps: dict):
         """snapshots 按实体类型存放：单个实体或实体列表（同一事件变更多份时）。"""
@@ -989,7 +1000,10 @@ class Store:
                              ("erratum", self.errata, "id"),
                              ("license", self.licenses, "id"),
                              ("order", self.orders, "id"),
-                             ("print_batch", self.batches, "batch_no")):
+                             ("print_batch", self.batches, "batch_no"),
+                             ("branch", self.branches, "branch_id"),
+                             ("exhibit", self.exhibits, "id"),
+                             ("display_grant", self.display_grants, "id")):
             got = snaps.get(t)
             if not got:
                 continue
@@ -3138,6 +3152,435 @@ class Store:
         }
         return out
 
+    # ---- 数字展陈：分馆 / 展位 / 展稿 / 分时展示授权 ----------------------
+    #
+    # 展稿(exhibit)把某分馆某展位的一次展示固化为一组有序引用
+    #   item = (reader_id, version_no, page_id)
+    # 引用的是建稿时的出版版页面（版本正文在建读本/勘误出版时已冻结），
+    # 之后该读本再出勘误新版本也不改变已发布展稿的底本。
+    #
+    # 展示授权(display_grant)由页面来源馆登记，五重限定：
+    #   分馆 branch_id / 读本 reader_id / 版次 version_no / 页 page_id /
+    #   UTC 时间窗 [valid_from, valid_to)（含起点、不含终点），可提前撤回；
+    # 同一页可有多条相互覆盖的有效授权。
+    #
+    # 馆务供给两条互相独立的同步通道：
+    #   GET /api/exhibit-sync/state          发布+授权+撤展位状态快照(单调 seq)
+    #   GET /api/exhibit-sync/content/<e>/<p> 单页正文（可分次下载/失败重送）
+
+    def exhibit_state_seq(self) -> int:
+        """展陈域状态的单调版本号：每条展陈域事件恰好推进 1。"""
+        return sum(1 for e in self.events
+                   if e["type"] in EXHIBIT_EVENT_TYPES)
+
+    def get_branch(self, branch_id: str) -> dict:
+        if branch_id not in self.branches:
+            raise ApiError(404, "branch_not_found",
+                           f"分馆 {branch_id} 未登记")
+        return self.branches[branch_id]
+
+    def get_exhibit(self, eid: str) -> dict:
+        if eid not in self.exhibits:
+            raise ApiError(404, "exhibit_not_found", f"展稿 {eid} 不存在")
+        return self.exhibits[eid]
+
+    def get_display_grant(self, gid: str) -> dict:
+        if gid not in self.display_grants:
+            raise ApiError(404, "display_grant_not_found",
+                           f"展示授权 {gid} 不存在")
+        return self.display_grants[gid]
+
+    def register_branch(self, body: dict, actor: dict) -> dict:
+        bid = str(body.get("branch_id") or "").strip()
+        if not bid:
+            raise ApiError(400, "branch_id_required", "需提供 branch_id（分馆编号）")
+        existing = self.branches.get(bid)
+        if existing is not None:
+            if body.get("name"):
+                existing["name"] = str(body["name"])
+            self._append_event("branch_registered", "branch", bid, actor,
+                               {"branch_id": bid, "idempotent": True},
+                               {"branch": existing})
+            return existing
+        branch = {"branch_id": bid, "name": str(body.get("name") or bid),
+                  "created_at": now_iso(), "updated_at": now_iso(),
+                  "booths": {}}
+        self.branches[bid] = branch
+        self._append_event("branch_registered", "branch", bid, actor,
+                           {"branch_id": bid, "name": branch["name"]},
+                           {"branch": branch})
+        return branch
+
+    def _ensure_branch_booth(self, branch_id: str, branch_name,
+                              booth_id: str, booth_name) -> tuple[dict, dict]:
+        branch = self.branches.get(branch_id)
+        if branch is None:
+            branch = {"branch_id": branch_id,
+                      "name": str(branch_name or branch_id),
+                      "created_at": now_iso(), "updated_at": now_iso(),
+                      "booths": {}}
+            self.branches[branch_id] = branch
+        if branch_name:
+            branch["name"] = str(branch_name)
+        booth = branch["booths"].get(booth_id)
+        if booth is None:
+            booth = {"booth_id": booth_id, "name": str(booth_name or booth_id),
+                    "status": "active", "created_at": now_iso(),
+                    "updated_at": now_iso(),
+                    "takedown_seq": 0, "last_takedown_at": None,
+                    "last_takedown_reason": "", "last_takedown_by": None,
+                    "last_exhibit_id": None}
+            branch["booths"][booth_id] = booth
+        if booth_name:
+            booth["name"] = str(booth_name)
+        return branch, booth
+
+    def publish_exhibit(self, body: dict, actor: dict) -> dict:
+        """
+        馆务为某分馆某展位发布新展稿：标题 + 按展示顺序排列的
+        (读本, 出版版, 页) 引用组。建稿时逐页冻结版次引用与正文指纹；
+        之后读本勘误出新版不影响本稿底本。
+        """
+        bid = str(body.get("branch_id") or "").strip()
+        booth_id = str(body.get("booth_id") or "").strip()
+        if not bid:
+            raise ApiError(400, "branch_id_required", "需提供 branch_id（分馆编号）")
+        if not booth_id:
+            raise ApiError(400, "booth_id_required", "需提供 booth_id（展位编号）")
+        title = str(body.get("title") or "").strip()
+        if not title:
+            raise ApiError(400, "title_required", "展稿需指定标题 title")
+        raw_items = body.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ApiError(400, "items_required",
+                           "展稿需含按展示顺序排列的非空 items")
+        eid = str(body.get("exhibit_id") or "").strip() or new_id("exh")
+        if eid in self.exhibits:
+            raise ApiError(409, "exhibit_exists", f"展稿编号 {eid} 已存在")
+        items, seen_refs = [], set()
+        for i, raw in enumerate(raw_items):
+            if not isinstance(raw, dict):
+                raise ApiError(400, "bad_item", f"items[{i}] 必须是对象")
+            rid = str(raw.get("reader_id") or "")
+            pid = str(raw.get("page_id") or "")
+            if not rid or not pid:
+                raise ApiError(400, "item_incomplete",
+                               f"items[{i}] 需含 reader_id 与 page_id")
+            _reader, ver, pages = self._version_pages(rid, raw.get("version_no"))
+            if pid not in pages:
+                raise ApiError(409, "page_not_in_edition",
+                               f"items[{i}] 的页 {pid} 不在读本 {rid} 的指定出版版中",
+                               details={"index": i, "reader_id": rid,
+                                        "version_no": ver["version_no"],
+                                        "page_id": pid})
+            pg = pages[pid]
+            ref_key = (rid, ver["version_no"], pid)
+            if ref_key in seen_refs:
+                raise ApiError(400, "duplicate_exhibit_page",
+                               "同一展稿中同一(读本,版次,页)不得重复出现")
+            seen_refs.add(ref_key)
+            items.append({"ordinal": i + 1, "reader_id": rid,
+                          "reader_title": _reader.get("title", ""),
+                          "version_no": ver["version_no"],
+                          "doc_id": ver["doc_id"],
+                          "publication_no": ver.get("publication_no"),
+                          "page_id": pid,
+                          "page_label": pg.get("page_label", ""),
+                          "origin_library": pg.get("origin_library", ""),
+                          "page_hash": exhibit_page_hash(pg)})
+        branch, booth = self._ensure_branch_booth(
+            bid, body.get("branch_name"), booth_id, body.get("booth_name"))
+        seq = self.exhibit_state_seq() + 1
+        exhibit = {"id": eid, "seq": seq, "branch_id": bid,
+                   "booth_id": booth_id, "title": title, "items": items,
+                   "state": "published", "published_at": now_iso(),
+                   "published_by": actor["id"], "created_at": now_iso()}
+        self.exhibits[eid] = exhibit
+        # 新稿发布使展位回到开放状态；撤下屏障 takedown_seq 原样保留：
+        # 只有发布序号 seq 大于最近一次撤下序号的展稿才有启用资格。
+        booth["status"] = "active"
+        booth["last_exhibit_id"] = eid
+        booth["updated_at"] = now_iso()
+        branch["updated_at"] = now_iso()
+        self._append_event("exhibit_published", "exhibit", eid, actor,
+                            {"exhibit_id": eid, "seq": seq, "branch_id": bid,
+                             "booth_id": booth_id, "title": title,
+                             "pages": len(items),
+                             "refs": [{"reader_id": x["reader_id"],
+                                       "version_no": x["version_no"],
+                                       "page_id": x["page_id"]}
+                                      for x in items]},
+                            {"exhibit": exhibit, "branch": branch})
+        return self.exhibit_view(eid)
+
+    def take_down_booth(self, branch_id: str, booth_id: str,
+                        body: dict, actor: dict) -> dict:
+        """
+        撤下展位：推进该展位的撤下屏障序号，同时结束此前所有展稿的展示资格。
+        之后重新发布的展稿只有 seq 大于本次撤下序号的才能被分馆启用。
+        """
+        branch = self.branches.get(branch_id)
+        if branch is None or booth_id not in branch["booths"]:
+            raise ApiError(404, "booth_not_found",
+                           f"分馆 {branch_id} 没有展位 {booth_id}")
+        booth = branch["booths"][booth_id]
+        seq = self.exhibit_state_seq() + 1
+        before = booth.get("status")
+        booth["status"] = "taken_down"
+        booth["takedown_seq"] = seq
+        booth["last_takedown_at"] = now_iso()
+        booth["last_takedown_reason"] = str(body.get("reason", ""))
+        booth["last_takedown_by"] = actor["id"]
+        booth["updated_at"] = now_iso()
+        branch["updated_at"] = now_iso()
+        ended = sorted(e["id"] for e in self.exhibits.values()
+                        if e["branch_id"] == branch_id
+                        and e["booth_id"] == booth_id and e["seq"] <= seq)
+        self._append_event("booth_taken_down", "booth",
+                           f"{branch_id}/{booth_id}", actor,
+                           {"branch_id": branch_id, "booth_id": booth_id,
+                            "seq": seq, "before": before,
+                            "ended_exhibits": ended,
+                            "reason": booth["last_takedown_reason"]},
+                           {"branch": branch})
+        return {"branch": self.branch_view(branch_id),
+                "takedown_seq": seq, "ended_exhibit_ids": ended}
+
+    def create_display_grant(self, body: dict, actor: dict) -> dict:
+        """
+        来源馆为「本馆提供的页」登记分时展示授权。授权五重限定：
+        分馆、读本、版次、页、UTC 时间窗 [valid_from, valid_to)。
+        只能授权 origin_library 等于本馆的页；时间窗含起点不含终点。
+        """
+        library = str(body.get("library") or actor.get("library") or "").strip()
+        if not library:
+            raise ApiError(400, "library_required",
+                           "展示授权须由页面来源馆登记并指明 library")
+        gid = str(body.get("grant_id") or "").strip() or new_id("grt")
+        if gid in self.display_grants:
+            raise ApiError(409, "grant_exists", f"展示授权编号 {gid} 已存在")
+        bid = str(body.get("branch_id") or "").strip()
+        rid = str(body.get("reader_id") or "").strip()
+        pid = str(body.get("page_id") or "").strip()
+        if not bid:
+            raise ApiError(400, "branch_id_required", "授权需限定 branch_id（分馆）")
+        if not rid or not pid:
+            raise ApiError(400, "item_incomplete",
+                           "授权需含 reader_id 与 page_id")
+        version_no = opt_int(body.get("version_no"), "version_no")
+        _reader, ver, pages = self._version_pages(rid, version_no)
+        if pid not in pages:
+            raise ApiError(409, "page_not_in_edition",
+                           f"授权页 {pid} 不在读本 {rid} 的版次 {version_no} 中",
+                           details={"page_id": pid, "reader_id": rid,
+                                    "version_no": ver["version_no"]})
+        pg = pages[pid]
+        if pg.get("origin_library") != library:
+            raise ApiError(409, "page_other_library",
+                           "每家来源馆只能给自己提供的页授权",
+                           details={"page_id": pid,
+                                    "origin_library": pg.get("origin_library"),
+                                    "requesting_library": library})
+        start = parse_utc(body.get("valid_from"))
+        end = parse_utc(body.get("valid_to"))
+        if end <= start:
+            raise ApiError(400, "bad_time_window",
+                           "授权时间窗须满足 valid_from < valid_to（含起点、不含终点）")
+        grant = {"id": gid, "library": library, "branch_id": bid,
+                 "reader_id": rid, "version_no": ver["version_no"],
+                 "page_id": pid, "valid_from": iso_utc(start),
+                 "valid_to": iso_utc(end), "withdrawn": False,
+                 "withdrawn_at": None, "withdrawn_by": None,
+                 "withdraw_reason": "", "reason": str(body.get("reason", "")),
+                 "created_at": now_iso(), "created_by": actor["id"]}
+        self.display_grants[gid] = grant
+        self._append_event("display_grant_registered", "display_grant", gid,
+                           actor, {"grant_id": gid, "library": library,
+                                   "branch_id": bid, "reader_id": rid,
+                                   "version_no": ver["version_no"],
+                                   "page_id": pid,
+                                   "valid_from": grant["valid_from"],
+                                   "valid_to": grant["valid_to"]},
+                           {"display_grant": grant})
+        return self.grant_view(gid)
+
+    def withdraw_display_grant(self, gid: str, body: dict, actor: dict) -> dict:
+        """来源馆可提前撤回授权；受理即固化，分馆下次状态同步立即生效。"""
+        grant = self.get_display_grant(gid)
+        library = str(body.get("library") or actor.get("library") or "").strip()
+        if not library or library != grant["library"]:
+            raise ApiError(403, "not_grant_owner",
+                           "只有该授权页面的来源馆可以撤回展示授权")
+        if grant["withdrawn"]:
+            out = self.grant_view(gid)
+            out["idempotent_replay"] = True
+            return out
+        grant["withdrawn"] = True
+        grant["withdrawn_at"] = now_iso()
+        grant["withdrawn_by"] = actor["id"]
+        grant["withdraw_reason"] = str(body.get("reason", ""))
+        self._append_event("display_grant_withdrawn", "display_grant", gid,
+                           actor, {"grant_id": gid, "library": library,
+                                   "withdrawn_at": grant["withdrawn_at"]},
+                           {"display_grant": grant})
+        return self.grant_view(gid)
+
+    def grant_view(self, gid: str) -> dict:
+        g = copy.deepcopy(self.get_display_grant(gid))
+        g["currently_valid"] = grant_is_valid(g)
+        return g
+
+    def exhibit_view(self, eid: str) -> dict:
+        ex = copy.deepcopy(self.get_exhibit(eid))
+        ex["authorization"] = exhibit_grant_status(ex, self.display_grants)
+        return ex
+
+    def branch_view(self, branch_id: str) -> dict:
+        branch = copy.deepcopy(self.get_branch(branch_id))
+        for booth in branch.get("booths", {}).values():
+            same = [e for e in self.exhibits.values()
+                    if e["branch_id"] == branch_id
+                    and e["booth_id"] == booth["booth_id"]]
+            latest = max(same, key=lambda e: e["seq"], default=None)
+            booth["latest_exhibit_id"] = latest["id"] if latest else None
+            booth["latest_exhibit_seq"] = latest["seq"] if latest else 0
+            booth["post_takedown_exhibit_ids"] = sorted(
+                e["id"] for e in same
+                if e["seq"] > booth.get("takedown_seq", 0))
+        return branch
+
+    def exhibit_sync_state(self, branch_filter: str | None) -> dict:
+        """
+        状态同步通道：返回馆务展陈域的完整当前快照与单调 state_seq。
+        分馆以 state_seq 判定新旧，并行/乱序返回的快照只有不旧于本地的才生效。
+        """
+        branches = []
+        for bid in sorted(self.branches):
+            if branch_filter and bid != branch_filter:
+                continue
+            bv = self.branch_view(bid)
+            branches.append({"branch_id": bv["branch_id"], "name": bv["name"],
+                             "created_at": bv.get("created_at"),
+                             "updated_at": bv.get("updated_at"),
+                             "booths": [bv["booths"][k]
+                                        for k in sorted(bv["booths"])]})
+        exhibits = [copy.deepcopy(e) for e in
+                    sorted(self.exhibits.values(), key=lambda e: e["seq"])
+                    if not branch_filter or e["branch_id"] == branch_filter]
+        grants = [copy.deepcopy(g) for g in
+                  sorted(self.display_grants.values(),
+                         key=lambda g: (g["created_at"], g["id"]))
+                  if not branch_filter or g["branch_id"] == branch_filter]
+        return {"service": "museum-exhibit-sync",
+                "state_seq": self.exhibit_state_seq(),
+                "generated_at": now_iso(),
+                "branch_filter": branch_filter or None,
+                "branches": branches, "exhibits": exhibits, "grants": grants}
+
+    def exhibit_content(self, eid: str, pid: str) -> dict:
+        """正文下载通道：按展稿+页返回冻结版次的完整页文与版次信息。"""
+        ex = self.get_exhibit(eid)
+        item = next((it for it in ex["items"] if it["page_id"] == pid), None)
+        if item is None:
+            raise ApiError(404, "page_not_in_exhibit",
+                           f"展稿 {eid} 不含页 {pid}")
+        reader = self.get_reader(item["reader_id"])
+        ver = self._reader_version(reader, item["version_no"])
+        pg = next((p for p in ver["pages"] if p["page_id"] == pid), None)
+        if pg is None:
+            raise ApiError(409, "page_version_missing",
+                           f"展稿引用的版次页 {pid} 已不可用")
+        return {"service": "museum-exhibit-content",
+                "exhibit_id": eid, "page_id": pid,
+                "ordinal": pg["ordinal"],
+                "page_label": pg.get("page_label", ""),
+                "reader_id": reader["id"],
+                "reader_title": reader.get("title", ""),
+                "version_no": ver["version_no"], "doc_id": ver["doc_id"],
+                "publication_no": ver.get("publication_no"),
+                "origin_library": pg.get("origin_library", ""),
+                "lines": copy.deepcopy(pg["lines"]),
+                "page_hash": exhibit_page_hash(pg)}
+
+
+# ---------------------------------------------------------------------------
+# 数字展陈：时间窗 / 页指纹纯函数（馆务端与分馆端口径一致）
+# ---------------------------------------------------------------------------
+
+EXHIBIT_EVENT_TYPES = {
+    "branch_registered", "exhibit_published", "booth_taken_down",
+    "display_grant_registered", "display_grant_withdrawn",
+}
+
+
+def parse_utc(value) -> datetime:
+    """解析 ISO 8601 时间；朴素时间按 UTC 处理，结果统一为 aware UTC。"""
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ApiError(400, "bad_iso_time",
+                           f"时间必须是 ISO 8601 UTC 字符串: {value}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def exhibit_page_hash(page: dict) -> str:
+    """展稿页正文指纹：分馆下载后按同一口径重算校验，防止错页/混版。"""
+    return sha256({"page_id": page["page_id"], "ordinal": page["ordinal"],
+                   "page_label": page.get("page_label", ""),
+                   "lines": page.get("lines", [])})
+
+
+def grant_is_valid(grant: dict, now: datetime | None = None) -> bool:
+    """授权在 now 是否有效：未撤回且 valid_from <= now < valid_to。"""
+    if grant.get("withdrawn"):
+        return False
+    now = now or datetime.now(timezone.utc)
+    return parse_utc(grant["valid_from"]) <= now < parse_utc(grant["valid_to"])
+
+
+def exhibit_grant_status(exhibit: dict, grants: dict[str, dict],
+                         now: datetime | None = None) -> dict:
+    """逐页核对展稿每一页是否至少有一条当前有效授权（多授权取并集）。"""
+    now = now or datetime.now(timezone.utc)
+    rows, all_ok = [], True
+    for it in exhibit["items"]:
+        covering = [g for g in grants.values()
+                    if g["branch_id"] == exhibit["branch_id"]
+                    and g["reader_id"] == it["reader_id"]
+                    and g["version_no"] == it["version_no"]
+                    and g["page_id"] == it["page_id"]]
+        valid, withdrawn, expired, future = [], [], [], []
+        for g in covering:
+            if g.get("withdrawn"):
+                withdrawn.append(g["id"])
+            elif grant_is_valid(g, now):
+                valid.append(g["id"])
+            elif parse_utc(g["valid_from"]) > now:
+                future.append(g["id"])
+            else:
+                expired.append(g["id"])
+        authorized = bool(valid)
+        all_ok = all_ok and authorized
+        rows.append({"page_id": it["page_id"], "ordinal": it["ordinal"],
+                     "authorized": authorized,
+                     "valid_grant_ids": sorted(valid),
+                     "withdrawn_grant_ids": sorted(withdrawn),
+                     "expired_grant_ids": sorted(expired),
+                     "future_grant_ids": sorted(future)})
+    return {"all_authorized": all_ok, "pages": rows}
+
 
 # ---------------------------------------------------------------------------
 # HTTP 层
@@ -3186,6 +3629,23 @@ ROUTES = [
     ("POST", r"^/api/print/batches/(?P<no>[^/]+)/stop$", "stop_print_batch"),
     ("POST", r"^/api/print/reconcile$", "reconcile_print"),
     ("GET", r"^/api/copy-accounting$", "copy_accounting"),
+    # ---- 数字展陈：分馆/展位/展稿/展示授权/同步通道 ----
+    ("POST", r"^/api/branches$", "register_branch"),
+    ("GET", r"^/api/branches$", "list_branches"),
+    ("GET", r"^/api/branches/(?P<branch>[^/]+)$", "get_branch"),
+    ("POST", r"^/api/branches/(?P<branch>[^/]+)/booths/(?P<booth>[^/]+)/takedown$",
+     "takedown_booth"),
+    ("POST", r"^/api/exhibits$", "publish_exhibit"),
+    ("GET", r"^/api/exhibits$", "list_exhibits"),
+    ("GET", r"^/api/exhibits/(?P<id>[^/]+)$", "get_exhibit"),
+    ("POST", r"^/api/display-grants$", "create_display_grant"),
+    ("GET", r"^/api/display-grants$", "list_display_grants"),
+    ("GET", r"^/api/display-grants/(?P<id>[^/]+)$", "get_display_grant"),
+    ("POST", r"^/api/display-grants/(?P<id>[^/]+)/withdraw$",
+     "withdraw_display_grant"),
+    ("GET", r"^/api/exhibit-sync/state$", "exhibit_sync_state"),
+    ("GET", r"^/api/exhibit-sync/content/(?P<exhibit>[^/]+)/(?P<page>[^/]+)$",
+     "exhibit_content"),
     ("GET", r"^/api/events$", "list_events"),
     ("GET", r"^/api/verify$", "verify"),
     ("GET", r"^/api/health$", "health"),
@@ -3264,6 +3724,10 @@ class Handler(BaseHTTPRequestHandler):
                 "licenses": len(self.store.licenses),
                 "orders": len(self.store.orders),
                 "print_batches": len(self.store.batches),
+                "branches": len(self.store.branches),
+                "exhibits": len(self.store.exhibits),
+                "display_grants": len(self.store.display_grants),
+                "exhibit_state_seq": self.store.exhibit_state_seq(),
                 "print_url": self.store.print_client.base_url,
                 "events": len(self.store.events)}
 
@@ -3444,6 +3908,73 @@ class Handler(BaseHTTPRequestHandler):
 
     def copy_accounting(self, p, body, qs):
         return self.store.copy_accounting_view()
+
+    # ---- 数字展陈端点 ----------------------------------------------------
+
+    def register_branch(self, p, body, qs):
+        return self.store.register_branch(body, req_actor(body, qs))
+
+    def list_branches(self, p, body, qs):
+        items = [self.store.branch_view(bid) for bid in sorted(self.store.branches)]
+        return {"items": items, "count": len(items)}
+
+    def get_branch(self, p, body, qs):
+        return self.store.branch_view(p["branch"])
+
+    def takedown_booth(self, p, body, qs):
+        return self.store.take_down_booth(p["branch"], p["booth"], body,
+                                           req_actor(body, qs))
+
+    def publish_exhibit(self, p, body, qs):
+        return self.store.publish_exhibit(body, req_actor(body, qs))
+
+    def list_exhibits(self, p, body, qs):
+        items = []
+        for eid in sorted(self.store.exhibits,
+                          key=lambda x: self.store.exhibits[x]["seq"]):
+            ex = self.store.exhibit_view(eid)
+            if "branch" in qs and ex["branch_id"] not in qs["branch"]:
+                continue
+            if "booth" in qs and ex["booth_id"] not in qs["booth"]:
+                continue
+            items.append(ex)
+        return {"items": items, "count": len(items)}
+
+    def get_exhibit(self, p, body, qs):
+        return self.store.exhibit_view(p["id"])
+
+    def create_display_grant(self, p, body, qs):
+        return self.store.create_display_grant(body, req_actor(body, qs))
+
+    def list_display_grants(self, p, body, qs):
+        items = []
+        for gid in sorted(self.store.display_grants):
+            g = self.store.grant_view(gid)
+            if "branch" in qs and g["branch_id"] not in qs["branch"]:
+                continue
+            if "library" in qs and g["library"] not in qs["library"]:
+                continue
+            if "reader" in qs and g["reader_id"] not in qs["reader"]:
+                continue
+            if "withdrawn" in qs and \
+                    str(g["withdrawn"]).lower() not in qs["withdrawn"]:
+                continue
+            items.append(g)
+        return {"items": items, "count": len(items)}
+
+    def get_display_grant(self, p, body, qs):
+        return self.store.grant_view(p["id"])
+
+    def withdraw_display_grant(self, p, body, qs):
+        return self.store.withdraw_display_grant(p["id"], body,
+                                                 req_actor(body, qs))
+
+    def exhibit_sync_state(self, p, body, qs):
+        branch = qs.get("branch", [None])[0]
+        return self.store.exhibit_sync_state(branch)
+
+    def exhibit_content(self, p, body, qs):
+        return self.store.exhibit_content(p["exhibit"], p["page"])
 
     def list_events(self, p, body, qs):
         events = self.store.events
